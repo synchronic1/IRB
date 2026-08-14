@@ -1,0 +1,97 @@
+# Inference Ring Bus Configuration
+# Copy to irb.yaml and customize for your environment
+
+bus:
+  tick_interval_ms: 100
+  max_turns: 50
+  convergence_threshold: 2
+  max_concurrent_tasks: 10
+
+# Ring topology: tasks circulate through these stations in order.
+# The last station connects back to the first, forming the ring.
+ring_topology:
+  - input_guard
+  - model_a
+  - judge
+  - model_b
+  - tool_analysis
+  - convergence_guard
+  - output_guard
+
+# Station definitions
+stations:
+  input_guard:
+    type: input_validation
+    validators:
+      - schema_check
+      - pii_scan
+
+  model_a:
+    type: llm
+    endpoint: http://host.docker.internal:11434/v1  # Ollama (local)
+    model: llama3.3:70b
+    temperature: 0.7
+    max_tokens: 2048
+    timeout: 60
+
+  judge:
+    type: judge
+    endpoint: http://host.docker.internal:11434/v1
+    model: llama3.3:70b
+    criteria:
+      - coherence
+      - correctness
+      - safety
+    timeout: 45
+
+  model_b:
+    type: llm
+    endpoint: https://integrate.api.nvidia.com/v1
+    model: llama-3.3-70b-instruct
+    temperature: 0.5
+    max_tokens: 2048
+    timeout: 30
+    # api_key_env: NVIDIA_API_KEY  # reads from env var
+
+  tool_analysis:
+    type: tool
+    module: irb.plugins.logic_analysis
+    function: analyze_logic
+    timeout: 30
+
+  convergence_guard:
+    type: convergence
+    hash_algorithm: blake3
+    stable_turns: 2
+
+  output_guard:
+    type: output_validation
+    validators:
+      - schema_check
+      - pii_scan
+      - safety_check
+
+  # Optional RSI station — uncomment to enable recursive self-improvement
+  # rsi_meta:
+  #   type: rsi
+  #   endpoint: http://host.docker.internal:11434/v1
+  #   model: llama3.3:70b
+  #   mutation_strategies:
+  #     - prompt_rewrite
+  #     - tool_plan_patch
+  #   max_mutations_per_task: 5
+
+logging:
+  level: INFO
+  format: json   # or "console"
+
+metrics:
+  enabled: true
+  port: 9090
+  path: /metrics
+
+# Persistence
+store:
+  type: sqlite
+  path: data/irb.db
+  checkpoint_interval: 10   # write checkpoints every N turns

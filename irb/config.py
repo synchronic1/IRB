@@ -1,0 +1,144 @@
+"""Configuration models and loader for IRB."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings
+
+
+class BusConfig(BaseModel):
+    """Core bus runtime settings."""
+
+    tick_interval_ms: int = 100
+    max_turns: int = 50
+    convergence_threshold: int = 2
+    max_concurrent_tasks: int = 10
+
+
+class LLMStationConfig(BaseModel):
+    """Configuration for an LLM inference station."""
+
+    type: Literal["llm"]
+    endpoint: str
+    model: str
+    temperature: float = 0.7
+    max_tokens: int = 2048
+    timeout: int = 60
+    api_key_env: str | None = None
+
+
+class JudgeStationConfig(BaseModel):
+    """Configuration for an LLM-as-a-Judge station."""
+
+    type: Literal["judge"]
+    endpoint: str
+    model: str
+    criteria: list[str] = Field(default_factory=list)
+    timeout: int = 45
+    api_key_env: str | None = None
+
+
+class ToolStationConfig(BaseModel):
+    """Configuration for a Python tool/function station."""
+
+    type: Literal["tool"]
+    module: str
+    function: str
+    timeout: int = 30
+
+
+class GuardStationConfig(BaseModel):
+    """Configuration for input/output/convergence guard stations."""
+
+    type: Literal["input_validation", "output_validation", "convergence"]
+    validators: list[str] = Field(default_factory=list)
+    hash_algorithm: Literal["blake3"] = "blake3"
+    stable_turns: int = 2
+
+
+class RSIStationConfig(BaseModel):
+    """Configuration for the Recursive Self-Improvement station."""
+
+    type: Literal["rsi"]
+    endpoint: str
+    model: str
+    mutation_strategies: list[str] = Field(default_factory=list)
+    max_mutations_per_task: int = 5
+    timeout: int = 60
+    api_key_env: str | None = None
+
+
+class DeadLetterStationConfig(BaseModel):
+    """Configuration for the dead-letter (failure handling) station."""
+
+    type: Literal["dead_letter"]
+    queue_path: str = "data/dead_letter"
+
+
+StationConfig = (
+    LLMStationConfig
+    | JudgeStationConfig
+    | ToolStationConfig
+    | GuardStationConfig
+    | RSIStationConfig
+    | DeadLetterStationConfig
+)
+
+
+class LoggingConfig(BaseModel):
+    """Structured logging settings."""
+
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    format: Literal["json", "console"] = "json"
+
+
+class MetricsConfig(BaseModel):
+    """Prometheus metrics export settings."""
+
+    enabled: bool = True
+    port: int = 9090
+    path: str = "/metrics"
+
+
+class StoreConfig(BaseModel):
+    """Persistence settings."""
+
+    type: Literal["sqlite"] = "sqlite"
+    path: str = "data/irb.db"
+    checkpoint_interval: int = 10
+
+
+class RingConfig(BaseModel):
+    """Top-level IRB configuration."""
+
+    bus: BusConfig = Field(default_factory=BusConfig)
+    ring_topology: list[str] = Field(default_factory=list)
+    stations: dict[str, Any] = Field(default_factory=dict)
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
+    metrics: MetricsConfig = Field(default_factory=MetricsConfig)
+    store: StoreConfig = Field(default_factory=StoreConfig)
+
+    @field_validator("ring_topology")
+    @classmethod
+    def _topology_non_empty(cls, v: list[str]) -> list[str]:
+        if len(v) < 2:
+            raise ValueError("ring_topology must contain at least 2 stations")
+        return v
+
+    def get_station_config(self, name: str) -> dict[str, Any] | None:
+        """Return raw config dict for a named station."""
+        return self.stations.get(name)
+
+
+def load_config(path: str | Path) -> RingConfig:
+    """Load IRB configuration from a YAML file."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    with path.open("r", encoding="utf-8") as f:
+        raw = yaml.safe_load(f)
+    return RingConfig.model_validate(raw)

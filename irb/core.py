@@ -1,0 +1,355 @@
+"""Core RingBus runtime — the always-on inference loop."""
+
+from __future__ import annotations
+
+import asyncio
+import signal
+import sys
+from collections import deque
+from typing import Any
+
+import structlog
+
+from .checkpoint import CheckpointManager
+from .config import BusConfig, RingConfig
+from .metrics import MetricsCollector
+from .off_ramp import OffRampManager
+from .station import AbstractStation, Station, StationHealth, HealthStatus
+from .task import Checkpoint, OffRampedTask, RingTask, TaskStatus, Verdict
+
+logger = structlog.get_logger("irb.core")
+
+
+class RingBus:
+    """
+    The Inference Ring Bus runtime.
+
+    Tasks circulate through stations in a configured ring topology.
+    Each task carries a checkpoint history. Tasks exit (off-ramp) only
+    when validation passes and convergence is detected.
+    """
+
+    def __init__(self, config: RingConfig) -> None:
+        self.config = config
+        self.bus_config: BusConfig = config.bus
+        self.stations: dict[str, Station] = {}
+        self.ring_order: list[str] = list(config.ring_topology)
+        self.task_queue: asyncio.Queue[RingTask] = asyncio.Queue()
+        self.running = False
+        self._shutdown_event = asyncio.Event()
+
+        # Support components
+        self.checkpoint_manager = CheckpointManager(config.store)
+        self.off_ramp = OffRampManager()
+        self.metrics = MetricsCollector(enabled=config.metrics.enabled)
+
+        # In-flight tracking
+        self._in_flight: set[str] = set()
+        self._task_registry: dict[str, RingTask] = {}
+        self._registry_lock = asyncio.Lock()
+
+        # Convergence tracking: task_id → deque of recent hashes
+        self._convergence_window: dict[str, deque[str]] = {}
+
+        logger.info(
+            "ring_bus_initialized",
+            stations=self.ring_order,
+            max_turns=self.bus_config.max_turns,
+            tick_interval_ms=self.bus_config.tick_interval_ms,
+        )
+
+    # ------------------------------------------------------------------
+    # Station registration
+    # ------------------------------------------------------------------
+    def register_station(self, station: Station) -> None:
+        """Register a station on the bus."""
+        self.stations[station.name] = station
+        logger.info("station_registered", name=station.name, type=type(station).__name__)
+
+    def unregister_station(self, name: str) -> None:
+        """Remove a station from the bus."""
+        if name in self.stations:
+            del self.stations[name]
+            logger.info("station_unregistered", name=name)
+
+    # ------------------------------------------------------------------
+    # Task lifecycle
+    # ------------------------------------------------------------------
+    async def inject_task(self, task: RingTask) -> None:
+        """Inject a new task onto the ring bus."""
+        if task.next_station not in self.stations:
+            task.next_station = self.ring_order[0]
+        async with self._registry_lock:
+            self._task_registry[str(task.task_id)] = task
+        await self.task_queue.put(task)
+        self.metrics.counter("irb_tasks_injected", 1)
+        logger.info("task_injected", task_id=str(task.task_id), next_station=task.next_station)
+
+    async def snapshot_task(self, task_id: str) -> RingTask | None:
+        """Snapshot a task for human review and remove it from circulation."""
+        async with self._registry_lock:
+            task = self._task_registry.get(task_id)
+            if task is None:
+                return None
+            task.status = TaskStatus.HUMAN_REVIEW
+            # Note: task may still be in the queue; we mark it so the step loop will route it
+            return task
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+    async def run(self) -> None:
+        """Start the continuous ring bus loop."""
+        self.running = True
+        logger.info("ring_bus_started")
+
+        # Set up signal handlers for graceful shutdown
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                asyncio.get_running_loop().add_signal_handler(sig, self._request_shutdown)
+            except (NotImplementedError, ValueError):
+                # Windows or no event loop
+                pass
+
+        try:
+            while self.running and not self._shutdown_event.is_set():
+                await self._tick()
+        except asyncio.CancelledError:
+            logger.info("ring_bus_cancelled")
+        finally:
+            self.running = False
+            logger.info("ring_bus_stopped")
+
+    def _request_shutdown(self) -> None:
+        """Signal handler: request graceful shutdown."""
+        logger.info("shutdown_signal_received")
+        self._shutdown_event.set()
+
+    async def _tick(self) -> None:
+        """Single iteration of the bus loop."""
+        # Wait for a task (with timeout to allow periodic checks)
+        try:
+            task = await asyncio.wait_for(
+                self.task_queue.get(),
+                timeout=self.bus_config.tick_interval_ms / 1000.0,
+            )
+        except asyncio.TimeoutError:
+            return
+
+        task_id = str(task.task_id)
+        self._in_flight.add(task_id)
+        task.current_station_start = asyncio.get_event_loop().time()
+
+        try:
+            await self._process_task(task)
+        except Exception as exc:
+            logger.exception(
+                "task_processing_error",
+                task_id=task_id,
+                station=task.next_station,
+                error=str(exc),
+            )
+            # Emit a FAIL checkpoint and re-queue for retry
+            task.add_checkpoint(
+                Checkpoint(
+                    station="ring_bus",
+                    verdict=Verdict.FAIL,
+                    reason=f"Unhandled exception: {exc}",
+                    retry_station=self._default_retry_station(task),
+                )
+            )
+            await self._requeue(task)
+        finally:
+            self._in_flight.discard(task_id)
+
+    async def _process_task(self, task: RingTask) -> None:
+        """Route a task to its next station and handle the checkpoint."""
+        station_name = task.next_station
+        station = self.stations.get(station_name)
+
+        if station is None:
+            logger.warning("station_not_found", station=station_name, task_id=str(task.task_id))
+            task.add_checkpoint(
+                Checkpoint(
+                    station=station_name,
+                    verdict=Verdict.FAIL,
+                    reason=f"Station '{station_name}' not found on bus",
+                    retry_station=self._default_retry_station(task),
+                )
+            )
+            await self._requeue(task)
+            return
+
+        # Process
+        logger.debug(
+            "task_entering_station",
+            task_id=str(task.task_id),
+            station=station_name,
+            turn_count=task.turn_count,
+        )
+
+        checkpoint = await station.process(task)
+        task.add_checkpoint(checkpoint)
+
+        logger.debug(
+            "task_exited_station",
+            task_id=str(task.task_id),
+            station=station_name,
+            verdict=checkpoint.verdict.value,
+        )
+
+        # Route based on verdict
+        if checkpoint.verdict == Verdict.PASS:
+            await self._handle_pass(task, station_name)
+        elif checkpoint.verdict == Verdict.FAIL:
+            await self._handle_fail(task, checkpoint)
+        elif checkpoint.verdict == Verdict.HUMAN_REVIEW:
+            await self._handle_human_review(task, checkpoint)
+
+    async def _handle_pass(self, task: RingTask, current_station: str) -> None:
+        """Handle a PASS checkpoint: advance to next station or off-ramp."""
+        # Advance ring pointer
+        next_station = self._next_station(current_station)
+        task.next_station = next_station
+
+        # Increment turn count when we complete a full lap
+        if next_station == self.ring_order[0]:
+            task.turn_count += 1
+            logger.debug(
+                "task_completed_turn",
+                task_id=str(task.task_id),
+                turn_count=task.turn_count,
+            )
+            self.metrics.counter("irb_task_turns", 1)
+
+        # Check convergence
+        if self._has_converged(task):
+            await self._off_ramp(task, reason="convergence")
+            return
+
+        # Check max turns
+        if task.turn_count >= self.bus_config.max_turns:
+            logger.warning(
+                "task_max_turns_reached",
+                task_id=str(task.task_id),
+                max_turns=self.bus_config.max_turns,
+            )
+            await self._off_ramp(task, reason="max_turns")
+            return
+
+        # Check expiry
+        if task.is_expired():
+            logger.warning("task_expired", task_id=str(task.task_id))
+            task.status = TaskStatus.FAILED
+            await self.off_ramp.handle_expired(task)
+            return
+
+        await self._requeue(task)
+
+    async def _handle_fail(self, task: RingTask, checkpoint: Checkpoint) -> None:
+        """Handle a FAIL checkpoint: route to retry station."""
+        retry = checkpoint.retry_station or self._default_retry_station(task)
+        task.next_station = retry
+        logger.info(
+            "task_failed_checkpoint",
+            task_id=str(task.task_id),
+            station=checkpoint.station,
+            reason=checkpoint.reason,
+            retry_station=retry,
+        )
+        self.metrics.counter("irb_checkpoints_failed", 1, tags={"station": checkpoint.station})
+        await self._requeue(task)
+
+    async def _handle_human_review(self, task: RingTask, checkpoint: Checkpoint) -> None:
+        """Handle a HUMAN_REVIEW checkpoint: remove from circulation."""
+        task.status = TaskStatus.HUMAN_REVIEW
+        logger.info(
+            "task_queued_for_human_review",
+            task_id=str(task.task_id),
+            station=checkpoint.station,
+            reason=checkpoint.reason,
+        )
+        self.metrics.counter("irb_tasks_human_review", 1)
+        await self.off_ramp.handle_human_review(task)
+
+    async def _requeue(self, task: RingTask) -> None:
+        """Put a task back onto the queue for continued circulation."""
+        await self.task_queue.put(task)
+        self.metrics.gauge("irb_queue_depth", self.task_queue.qsize())
+
+    async def _off_ramp(self, task: RingTask, reason: str) -> None:
+        """Remove a task from the ring and send it to the off-ramp."""
+        task.status = TaskStatus.OFF_RAMPED
+        logger.info(
+            "task_off_ramped",
+            task_id=str(task.task_id),
+            reason=reason,
+            total_turns=task.turn_count,
+            history_len=len(task.history),
+        )
+        self.metrics.counter("irb_tasks_off_ramped", 1, tags={"reason": reason})
+
+        off_ramped = OffRampedTask(
+            task_id=task.task_id,
+            payload=task.payload,
+            final_output=task.payload.content,
+            history=task.history,
+            total_turns=task.turn_count,
+            rsi_mutations=task.rsi_mutations,
+        )
+        await self.off_ramp.deliver(off_ramped)
+
+        # Persist checkpoint history
+        await self.checkpoint_manager.save_history(task.task_id, task.history)
+
+        # Clean up convergence tracking
+        self._convergence_window.pop(str(task.task_id), None)
+
+    # ------------------------------------------------------------------
+    # Routing helpers
+    # ------------------------------------------------------------------
+    def _next_station(self, current: str) -> str:
+        """Return the next station in the ring."""
+        try:
+            idx = self.ring_order.index(current)
+        except ValueError:
+            # Station not in ring order — default to first
+            return self.ring_order[0]
+        return self.ring_order[(idx + 1) % len(self.ring_order)]
+
+    def _default_retry_station(self, task: RingTask) -> str:
+        """Determine the default retry station for a failed task."""
+        # Default: go back to the first station for a fresh pass
+        # In practice this could be smarter (e.g., retry the same station)
+        return self.ring_order[0]
+
+    def _has_converged(self, task: RingTask) -> bool:
+        """Check if the task output has stabilized across turns."""
+        threshold = self.bus_config.convergence_threshold
+        if threshold <= 0:
+            return False
+
+        current_hash = task.compute_hash()
+        window = self._convergence_window.setdefault(str(task.task_id), deque(maxlen=threshold + 1))
+        window.append(current_hash)
+
+        # Need at least `threshold` consecutive stable hashes
+        if len(window) < threshold:
+            return False
+
+        # All hashes in the window must be identical
+        return len(set(window)) == 1
+
+    # ------------------------------------------------------------------
+    # Status / introspection
+    # ------------------------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        """Return current bus status for CLI/API."""
+        return {
+            "running": self.running,
+            "stations": list(self.stations.keys()),
+            "ring_order": self.ring_order,
+            "queue_depth": self.task_queue.qsize(),
+            "in_flight": len(self._in_flight),
+            "total_tasks_ever": len(self._task_registry),
+        }
