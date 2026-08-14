@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,6 +82,3 @@ class OffRampManager:
             "rsi_mutations": [m.model_dump() for m in task.rsi_mutations],
             "off_ramped_at": task.off_ramped_at.isoformat(),
         }
-
-
-import asyncio

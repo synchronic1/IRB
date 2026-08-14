@@ -95,3 +95,17 @@ store:
   type: sqlite
   path: data/irb.db
   checkpoint_interval: 10   # write checkpoints every N turns
+
+# Control plane — API, dashboard, and metrics on one port.
+# Without this the runtime binds nothing and no task can be injected
+# into a running bus.
+server:
+  enabled: true
+  host: 0.0.0.0
+  port: 9090
+
+# Where tasks go when they leave the ring. Relative paths resolve against
+# the working directory, so set them explicitly outside of dev.
+off_ramp:
+  file_sink: data/off_ramped.jsonl
+  human_review_queue: data/human_review.jsonl

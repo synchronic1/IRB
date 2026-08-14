@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import signal
-import sys
+import time
 from collections import deque
 from typing import Any
 
@@ -40,8 +40,12 @@ class RingBus:
 
         # Support components
         self.checkpoint_manager = CheckpointManager(config.store)
-        self.off_ramp = OffRampManager()
+        self.off_ramp = OffRampManager(
+            file_sink=config.off_ramp.file_sink,
+            human_review_queue=config.off_ramp.human_review_queue,
+        )
         self.metrics = MetricsCollector(enabled=config.metrics.enabled)
+        self.started_at: float | None = None
 
         # In-flight tracking
         self._in_flight: set[str] = set()
@@ -101,6 +105,7 @@ class RingBus:
     async def run(self) -> None:
         """Start the continuous ring bus loop."""
         self.running = True
+        self.started_at = time.time()
         logger.info("ring_bus_started")
 
         # Set up signal handlers for graceful shutdown
@@ -345,6 +350,9 @@ class RingBus:
     # ------------------------------------------------------------------
     def status(self) -> dict[str, Any]:
         """Return current bus status for CLI/API."""
+        by_status: dict[str, int] = {}
+        for task in self._task_registry.values():
+            by_status[task.status.value] = by_status.get(task.status.value, 0) + 1
         return {
             "running": self.running,
             "stations": list(self.stations.keys()),
@@ -352,4 +360,51 @@ class RingBus:
             "queue_depth": self.task_queue.qsize(),
             "in_flight": len(self._in_flight),
             "total_tasks_ever": len(self._task_registry),
+            "tasks_by_status": by_status,
+            "uptime_seconds": (time.time() - self.started_at) if self.started_at else 0,
+            "max_turns": self.bus_config.max_turns,
+            "tick_interval_ms": self.bus_config.tick_interval_ms,
         }
+
+    def _task_summary(self, task: RingTask) -> dict[str, Any]:
+        """Compact task view for list endpoints."""
+        last = task.history[-1] if task.history else None
+        return {
+            "task_id": str(task.task_id),
+            "status": task.status.value,
+            "turn_count": task.turn_count,
+            "next_station": task.next_station,
+            "content": task.payload.content,
+            "created_at": task.created_at.isoformat(),
+            "checkpoints": len(task.history),
+            "last_verdict": last.verdict.value if last else None,
+            "last_station": last.station if last else None,
+        }
+
+    def list_tasks(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return recent tasks, newest first."""
+        tasks = sorted(
+            self._task_registry.values(),
+            key=lambda t: t.created_at,
+            reverse=True,
+        )
+        return [self._task_summary(t) for t in tasks[:limit]]
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """Return full detail for a single task, including checkpoint history."""
+        task = self._task_registry.get(task_id)
+        if task is None:
+            return None
+        detail = self._task_summary(task)
+        detail["history"] = [
+            {
+                "station": cp.station,
+                "timestamp": cp.timestamp.isoformat(),
+                "verdict": cp.verdict.value,
+                "reason": cp.reason,
+                "retry_station": cp.retry_station,
+            }
+            for cp in task.history
+        ]
+        detail["rsi_mutations"] = [m.model_dump(mode="json") for m in task.rsi_mutations]
+        return detail

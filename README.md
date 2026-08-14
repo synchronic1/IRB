@@ -26,15 +26,38 @@ pip install -e ".[dev,metrics]"
 cp irb.yaml.example irb.yaml
 # Edit irb.yaml to point to your LLM endpoints (Ollama, OpenAI, NVIDIA NIM, etc.)
 
-# 3. Start the bus
+# 3. Start the bus (also serves the dashboard and API on :9090)
 irb run --config irb.yaml
 
-# 4. Inject a task (in another terminal)
-irb inject --task "Solve this logic puzzle: ..."
+# 4. Inject a task (in another terminal) — this reaches the running bus
+irb inject "Solve this logic puzzle: ..."
 
-# 5. Check status
+# 5. Check live status, or list tasks
 irb status
+irb tasks
 ```
+
+Then open <http://localhost:9090> for the dashboard.
+
+## Control plane
+
+`irb run` serves an HTTP control plane so a long-lived bus can actually be
+reached. `irb inject`, `irb status`, `irb tasks`, and `irb snapshot` are thin
+clients over it — point them elsewhere with `--url`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/` | Dashboard: ring topology, live tasks, inject form |
+| GET | `/healthz` | Liveness probe |
+| GET | `/api/status` | Queue depth, in-flight count, uptime, task counts |
+| GET | `/api/tasks` | Recent tasks, newest first |
+| GET | `/api/tasks/{id}` | One task with full checkpoint history |
+| POST | `/api/inject` | `{"content": "...", "station": null}` → task id |
+| POST | `/api/tasks/{id}/snapshot` | Pull a task out for human review |
+| GET | `/metrics` | Prometheus text exposition |
+
+Disable it with `server.enabled: false`; the bus then runs unreachable, which
+is only useful for embedding `RingBus` directly.
 
 ## Docker
 

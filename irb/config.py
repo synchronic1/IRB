@@ -112,6 +112,31 @@ class StoreConfig(BaseModel):
     checkpoint_interval: int = 10
 
 
+class OffRampConfig(BaseModel):
+    """Where tasks go when they leave the ring.
+
+    These are explicit so that tests and alternate deployments can redirect
+    them; they were previously hardcoded relative to the working directory,
+    which meant a test run would append to the production sink.
+    """
+
+    file_sink: str | None = "data/off_ramped.jsonl"
+    human_review_queue: str | None = "data/human_review.jsonl"
+
+
+class ServerConfig(BaseModel):
+    """Control-plane HTTP server.
+
+    Serves the API, the dashboard, and the metrics endpoint on one port so a
+    running bus can actually be reached — without it, `irb run` listens on
+    nothing and no task can ever be injected into it.
+    """
+
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = 9090
+
+
 class RingConfig(BaseModel):
     """Top-level IRB configuration."""
 
@@ -121,6 +146,8 @@ class RingConfig(BaseModel):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     metrics: MetricsConfig = Field(default_factory=MetricsConfig)
     store: StoreConfig = Field(default_factory=StoreConfig)
+    off_ramp: OffRampConfig = Field(default_factory=OffRampConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
 
     @field_validator("ring_topology")
     @classmethod
