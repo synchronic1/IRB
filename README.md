@@ -105,6 +105,96 @@ mypy irb/
 - [ ] Distributed ring (Raft consensus)
 - [ ] Web dashboard
 
+## Deployment
+
+### Production Deployment — CT 220 (heurchain-p002)
+
+IRB is deployed as a systemd service on **CT 220** (`192.168.1.220`) in the Proxmox cluster:
+
+| Setting | Value |
+|---------|-------|
+| **Host** | `192.168.1.220` (heurchain-p002) |
+| **Install path** | `/opt/irb` |
+| **Config** | `/opt/irb/irb.yaml` |
+| **Python** | 3.12 venv at `/opt/irb/venv` |
+| **Service** | `irb.service` (systemd) |
+| **LLM backend** | LiteLLM proxy on CT 214 (`192.168.1.214:4000`) |
+| **Metrics** | Prometheus on port `9090` |
+| **Logs** | `journalctl -u irb -f` |
+
+```bash
+# On CT 220
+systemctl status irb        # Check service status
+systemctl restart irb       # Restart the bus
+journalctl -u irb -f        # Follow logs
+```
+
+### Quick Deploy Script
+
+```bash
+# From Proxmox host (pver730xd)
+pct exec 220 -- bash -c "cd /opt/irb && git pull && /opt/irb/venv/bin/pip install -e . && systemctl restart irb"
+```
+
+## Infrastructure & CI/CD
+
+### Git Hosting — Gitea (CT 203)
+
+The project uses a **self-hosted Gitea** instance on **CT 203** (`192.168.1.203`) as the central git server for the LAN, with GitHub (`synchronic1/IRB`) as the public mirror.
+
+| Service | Endpoint | Notes |
+|---------|----------|-------|
+| **Gitea Web UI** | `http://192.168.1.203:3000` | Admin: `synchronic1` / `TempPass123!` |
+| **Gitea HTTP** | `http://192.168.1.203:3000/synchronic1/IRB.git` | Push/pull via HTTP |
+| **Gitea SSH** | `ssh://git@192.168.1.203:2222/synchronic1/IRB.git` | Push/pull via SSH (port 2222) |
+| **Git Daemon** | `git://192.168.1.203:9418/irb.git` | Anonymous read-only clone |
+| **GitHub Mirror** | `https://github.com/synchronic1/IRB` | Public mirror |
+
+### Git Remotes (Local)
+
+```bash
+# View remotes
+git remote -v
+
+# Push to GitHub
+git push origin main
+
+# Push to Gitea (triggers CI/CD)
+git push cluster main
+
+# Anonymous clone from LAN
+git clone git://192.168.1.203/irb.git
+```
+
+### Gitea Actions CI/CD
+
+A **Gitea Actions runner** (`cluster-runner-01`) is registered and executes CI pipelines on every push.
+
+**Workflow**: `.gitea/workflows/ci.yml`
+- **Test job**: Installs Python 3.12 deps, runs `pytest`, lint checks (`ruff`, `mypy`)
+- **Build job**: Builds Docker image (`docker build -t irb:latest`)
+
+**Runner logs**: `docker logs -f gitea-runner` on CT 203
+
+### CI/CD Hook (Legacy)
+
+A `post-receive` hook is also installed on the bare repo at `/opt/git/irb.git` for deployments that bypass Gitea Actions:
+- Checks out code to `/opt/irb-deploy`
+- Runs `pytest`
+- Restarts `irb.service` (if active)
+- **Log**: `tail -f /var/log/irb-ci.log`
+
+## Roadmap
+
+- [x] Python PoC (Phase 1)
+- [x] Deployed to CT 220 with systemd + LiteLLM backend
+- [x] Gitea self-hosted git + CI/CD (CT 203)
+- [x] GitHub mirror (`synchronic1/IRB`)
+- [ ] Rust production runtime (Phase 2)
+- [ ] WASM plugin sandbox
+- [ ] Distributed ring (Raft consensus)
+- [ ] Web dashboard
+
 ## License
 
 MIT
