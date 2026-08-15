@@ -88,17 +88,24 @@ class JudgeStation(ModelBackedStation):
             scores = json.loads(raw)
             passed = all(scores.get(c, 0.0) >= threshold for c in criteria)
 
+            # The weakest criterion is what holds the task in the ring, so that
+            # is the number the bus watches for improvement.
+            values = [float(scores.get(c, 0.0)) for c in criteria]
+            score = min(values) if values else None
+
             if passed:
                 return Checkpoint(
                     station=self.name,
                     verdict="PASS",
                     reason=f"Judge scores passed: {scores}",
+                    score=score,
                 )
             else:
                 return Checkpoint(
                     station=self.name,
                     verdict="FAIL",
                     reason=f"Judge scores failed: {scores}",
+                    score=score,
                 )
 
         except json.JSONDecodeError as exc:

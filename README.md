@@ -100,6 +100,60 @@ clients over it — point them elsewhere with `--url`.
 | GET | `/.well-known/ai-plugin.json` | Discovery manifest |
 | GET | `/metrics` | Prometheus text exposition |
 
+## Rings
+
+One runtime hosts several rings. The ring in `irb.yaml` is `default`; rings
+created at runtime are listed as cards in the dashboard and persisted to
+`data/rings.json`, so they stay reusable across restarts until decommissioned.
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/api/rings` | Every ring, with station counts and task totals |
+| POST | `/api/rings` | Create a ring from `{name, stations, ring_order}` |
+| GET | `/api/rings/{id}` | One ring with its station index |
+| DELETE | `/api/rings/{id}` | Decommission it (not the default ring) |
+| GET | `/api/station-types` | The schema the "add a process" form is built from |
+
+Every ring-scoped route works under a ring prefix, so `/api/rings/{id}/api/inject`
+and `/api/inject` are the same operation — the unprefixed form targets `default`.
+
+### Adding a process to a ring
+
+The `+` on the ring topology adds a station to a live ring. Tasks already in
+flight keep their `next_station` and rejoin the new order on their next hop.
+
+```bash
+curl -X POST http://bus:9090/api/rings/spec-refiner/api/stations -d '{
+  "name": "trim_step",
+  "spec": {"type": "tool", "script": "/opt/irb/steps/trim.py", "function": "run"},
+  "position": 1
+}'
+```
+
+A `tool` station takes either a `script` path to a `.py` file or an importable
+`module`, plus the `function` to call with the `RingTask`. Other types are
+`llm`, `judge`, `input_validation`, `output_validation`, `convergence`, and
+`rsi`; `GET /api/station-types` describes the fields each one needs.
+
+`DELETE /api/rings/{id}/api/stations/{name}` removes one, refusing to leave
+fewer than two.
+
+## Why a task leaves the ring
+
+| Reason | Trigger |
+|---|---|
+| `convergence` | The payload stopped changing for `convergence_threshold` checks |
+| `stagnation` | The best score has not improved across `stagnation_limit` scored checkpoints |
+| `max_turns` | The task completed `max_turns` laps |
+| `human_review` | A station returned HUMAN_REVIEW |
+
+Stagnation exists because a task the judge keeps failing would otherwise
+circulate forever: the FAIL path did not advance `turn_count`, so `max_turns`
+never applied. Both are fixed — a FAIL that returns to the entry station now
+counts as a lap, and a task whose score stops improving off-ramps. Set
+`stagnation_limit: 0` to disable, and `stagnation_epsilon` for how much a score
+must rise to count as progress.
+
 ## Agent interface
 
 Point an agent at `/llms.txt`. It is generated from the running bus, not

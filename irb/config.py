@@ -17,6 +17,12 @@ class BusConfig(BaseModel):
     max_turns: int = 50
     convergence_threshold: int = 2
     max_concurrent_tasks: int = 10
+    # Off-ramp a task whose best score has not improved across this many
+    # scored checkpoints. Without it, a task the judge keeps failing never
+    # advances turn_count and circulates forever. 0 disables.
+    stagnation_limit: int = 3
+    # How much a score must rise to count as improvement.
+    stagnation_epsilon: float = 0.01
 
 
 class LLMStationConfig(BaseModel):

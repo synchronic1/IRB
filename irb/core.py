@@ -64,8 +64,12 @@ class RingBus:
     when validation passes and convergence is detected.
     """
 
-    def __init__(self, config: RingConfig) -> None:
+    def __init__(self, config: RingConfig, ring_id: str = "default",
+                 name: str | None = None) -> None:
         self.config = config
+        self.ring_id = ring_id
+        self.name = name or ring_id
+        self.created_at = time.time()
         self.bus_config: BusConfig = config.bus
         self.stations: dict[str, Station] = {}
         self.ring_order: list[str] = list(config.ring_topology)
@@ -90,6 +94,10 @@ class RingBus:
         # Convergence tracking: task_id → deque of recent hashes
         self._convergence_window: dict[str, deque[str]] = {}
 
+        # Stagnation tracking: task_id → (best score seen, scored checkpoints
+        # since it last improved).
+        self._score_progress: dict[str, tuple[float, int]] = {}
+
         logger.info(
             "ring_bus_initialized",
             stations=self.ring_order,
@@ -110,6 +118,54 @@ class RingBus:
         if name in self.stations:
             del self.stations[name]
             logger.info("station_unregistered", name=name)
+
+    def add_station(self, name: str, spec: dict[str, Any], position: int | None = None) -> int:
+        """Build a station from a spec and splice it into the running ring.
+
+        Returns the index it occupies. Tasks already in flight keep their
+        `next_station`, so they rejoin the new order on their next hop.
+        """
+        from .factory import StationBuildError, build_station
+
+        if not name or not name.replace("_", "").replace("-", "").isalnum():
+            raise StationBuildError(
+                "station name must be alphanumeric, with underscores or hyphens"
+            )
+        if name in self.stations:
+            raise StationBuildError(f"station '{name}' already exists on this ring")
+
+        station = build_station(name, spec)
+        index = len(self.ring_order) if position is None else max(0, min(position, len(self.ring_order)))
+        self.ring_order.insert(index, name)
+        self.config.stations[name] = dict(spec)
+        self.register_station(station)
+        logger.info("station_added", ring=self.ring_id, name=name,
+                    type=spec.get("type"), position=index)
+        return index
+
+    def remove_station(self, name: str) -> None:
+        """Take a station out of the ring.
+
+        Refuses to leave fewer than two stations, which is the minimum a ring
+        can route around.
+        """
+        from .factory import StationBuildError
+
+        if name not in self.stations:
+            raise LookupError(f"unknown station '{name}'")
+        if len(self.ring_order) <= 2:
+            raise StationBuildError("a ring needs at least two stations")
+
+        self.ring_order = [s for s in self.ring_order if s != name]
+        self.config.stations.pop(name, None)
+        self.unregister_station(name)
+
+        # Anything pointing at the removed station is rerouted to the entry
+        # point rather than being stranded mid-ring.
+        for task in self._task_registry.values():
+            if task.next_station == name:
+                task.next_station = self.ring_order[0]
+        logger.info("station_removed", ring=self.ring_id, name=name)
 
     # ------------------------------------------------------------------
     # Task lifecycle
@@ -231,6 +287,13 @@ class RingBus:
         checkpoint = await station.process(task)
         task.add_checkpoint(checkpoint)
 
+        # A stagnating task must leave the ring regardless of verdict: on the
+        # FAIL path it would otherwise never advance turn_count and so never
+        # reach max_turns.
+        if self._is_stagnant(task, checkpoint):
+            await self._off_ramp(task, reason="stagnation")
+            return
+
         logger.debug(
             "task_exited_station",
             task_id=str(task.task_id),
@@ -298,7 +361,60 @@ class RingBus:
             retry_station=retry,
         )
         self.metrics.counter("irb_checkpoints_failed", 1, tags={"station": checkpoint.station})
+
+        # Returning to the entry station completes a lap just as a PASS does.
+        # Without this a task the judge keeps failing sat at turn_count 0 and
+        # never reached max_turns.
+        if retry == self.ring_order[0]:
+            task.turn_count += 1
+            self.metrics.counter("irb_task_turns", 1)
+            if task.turn_count >= self.bus_config.max_turns:
+                logger.warning(
+                    "task_max_turns_reached",
+                    task_id=str(task.task_id),
+                    max_turns=self.bus_config.max_turns,
+                )
+                await self._off_ramp(task, reason="max_turns")
+                return
+
+        if task.is_expired():
+            logger.warning("task_expired", task_id=str(task.task_id))
+            task.status = TaskStatus.FAILED
+            await self.off_ramp.handle_expired(task)
+            return
+
         await self._requeue(task)
+
+    def _is_stagnant(self, task: RingTask, checkpoint: Checkpoint) -> bool:
+        """True when the task's best score has stopped improving.
+
+        Only scored checkpoints count, so unscored guards never push a task
+        toward the limit.
+        """
+        limit = self.bus_config.stagnation_limit
+        if limit <= 0 or checkpoint.score is None:
+            return False
+
+        key = str(task.task_id)
+        best, stalled = self._score_progress.get(key, (float("-inf"), 0))
+        if checkpoint.score > best + self.bus_config.stagnation_epsilon:
+            self._score_progress[key] = (checkpoint.score, 0)
+            return False
+
+        stalled += 1
+        self._score_progress[key] = (best, stalled)
+        if stalled < limit:
+            return False
+
+        logger.warning(
+            "task_stagnated",
+            task_id=key,
+            best_score=None if best == float("-inf") else best,
+            latest_score=checkpoint.score,
+            checks_without_improvement=stalled,
+        )
+        self.metrics.counter("irb_tasks_stagnated", 1)
+        return True
 
     async def _handle_human_review(self, task: RingTask, checkpoint: Checkpoint) -> None:
         """Handle a HUMAN_REVIEW checkpoint: remove from circulation."""
@@ -342,8 +458,9 @@ class RingBus:
         # Persist checkpoint history
         await self.checkpoint_manager.save_history(task.task_id, task.history)
 
-        # Clean up convergence tracking
+        # Clean up per-task tracking
         self._convergence_window.pop(str(task.task_id), None)
+        self._score_progress.pop(str(task.task_id), None)
 
     # ------------------------------------------------------------------
     # Routing helpers

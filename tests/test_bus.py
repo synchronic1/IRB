@@ -120,3 +120,82 @@ async def test_convergence_persists_checkpoints(ring_config) -> None:
     assert len(stored) == len(task.history)
     assert [cp.station for cp in stored] == [cp.station for cp in task.history]
     await bus.checkpoint_manager.close()
+
+
+class ScoringStation(AbstractStation):
+    """A judge that fails with a fixed (or rising) score."""
+
+    def __init__(self, name: str, scores: list[float]) -> None:
+        super().__init__(name)
+        self.scores = scores
+        self.calls = 0
+
+    async def process(self, task: RingTask) -> Checkpoint:
+        score = self.scores[min(self.calls, len(self.scores) - 1)]
+        self.calls += 1
+        return Checkpoint(station=self.name, verdict=Verdict.FAIL,
+                          reason=f"score {score}", score=score)
+
+
+@pytest.mark.asyncio
+async def test_flat_score_off_ramps_instead_of_circulating_forever(ring_config) -> None:
+    """The bug: a task the judge keeps failing never advanced turn_count.
+
+    It now leaves the ring once its best score stops improving.
+    """
+    ring_config.bus.stagnation_limit = 3
+    bus = RingBus(ring_config)
+    judge = ScoringStation("station_a", [0.4])  # never improves
+    bus.register_station(judge)
+    bus.register_station(FakePassStation("station_b"))
+    bus.register_station(FakePassStation("station_c"))
+
+    task = RingTask(payload=TaskPayload(content="x"), next_station="station_a")
+    await bus.inject_task(task)
+    for _ in range(40):
+        await bus._tick()
+
+    assert task.status is TaskStatus.OFF_RAMPED
+    # First score sets the baseline, then three checks without improvement.
+    assert judge.calls == 4
+    await bus.checkpoint_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_improving_score_keeps_circulating(ring_config) -> None:
+    """Improvement resets the counter, so a task making progress is not cut off."""
+    ring_config.bus.stagnation_limit = 2
+    bus = RingBus(ring_config)
+    judge = ScoringStation("station_a", [0.1, 0.3, 0.5, 0.7, 0.9])
+    bus.register_station(judge)
+    bus.register_station(FakePassStation("station_b"))
+    bus.register_station(FakePassStation("station_c"))
+
+    task = RingTask(payload=TaskPayload(content="x"), next_station="station_a")
+    await bus.inject_task(task)
+    for _ in range(5):
+        await bus._tick()
+
+    assert task.status is TaskStatus.CIRCULATING
+    assert judge.calls == 5
+    await bus.checkpoint_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_failing_task_advances_turns_and_hits_max(ring_config) -> None:
+    """Returning to the entry station on FAIL completes a lap, so max_turns applies."""
+    ring_config.bus.stagnation_limit = 0  # isolate the turn-counting fix
+    ring_config.bus.max_turns = 3
+    bus = RingBus(ring_config)
+    bus.register_station(ScoringStation("station_a", [0.4]))
+    bus.register_station(FakePassStation("station_b"))
+    bus.register_station(FakePassStation("station_c"))
+
+    task = RingTask(payload=TaskPayload(content="x"), next_station="station_a")
+    await bus.inject_task(task)
+    for _ in range(30):
+        await bus._tick()
+
+    assert task.turn_count >= 3
+    assert task.status is TaskStatus.OFF_RAMPED
+    await bus.checkpoint_manager.close()

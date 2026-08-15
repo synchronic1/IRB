@@ -21,6 +21,7 @@ from urllib.parse import unquote, urlparse
 
 import structlog
 
+from .factory import STATION_TYPES, StationBuildError, validate_spec
 from .task import RingTask, TaskPayload
 from .ui import DASHBOARD_HTML
 
@@ -70,7 +71,7 @@ class Response:
             f"Content-Length: {len(self.body)}\r\n"
             "Access-Control-Allow-Origin: *\r\n"
             "Access-Control-Allow-Headers: Content-Type\r\n"
-            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n"
             "\r\n"
@@ -82,12 +83,23 @@ class ControlServer:
     """Serves the IRB API, dashboard, and metrics for a running bus."""
 
     def __init__(self, bus: Any, host: str = "0.0.0.0", port: int = 9090,
-                 metrics_path: str = "/metrics") -> None:
+                 metrics_path: str = "/metrics", manager: Any = None) -> None:
         self.bus = bus
         self.host = host
         self.port = port
         self.metrics_path = metrics_path
+        # When a manager is present the server hosts many rings; `bus` stays
+        # the default one so existing routes and clients keep working.
+        self.manager = manager
         self._server: asyncio.AbstractServer | None = None
+
+    def _ring(self, ring_id: str) -> Any:
+        """Resolve a ring by id, falling back to the default bus."""
+        if self.manager is None:
+            if ring_id in ("default", self.bus.ring_id):
+                return self.bus
+            raise LookupError(f"unknown ring '{ring_id}'")
+        return self.manager.get(ring_id)
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -167,6 +179,30 @@ class ControlServer:
     async def _route(self, method: str, path: str, body: bytes) -> Response:
         path = path.rstrip("/") or "/"
 
+        # Ring-scoped routes delegate to the same handlers as the default ring,
+        # so there is one implementation of each operation.
+        if path.startswith("/api/rings/"):
+            rest = path[len("/api/rings/"):]
+            ring_id, _, tail = rest.partition("/")
+            try:
+                ring = self._ring(ring_id)
+            except LookupError as exc:
+                return Response.error(str(exc), 404)
+            if not tail and method == "DELETE":
+                return await self._decommission_ring(ring_id)
+            if not tail and method == "GET":
+                return Response.json(self._ring_detail(ring))
+            return await self._ring_route(ring, method, "/" + tail, body)
+
+        if path == "/api/rings" and method == "GET":
+            if self.manager is None:
+                return Response.json({"rings": [self._ring_summary(self.bus)]})
+            return Response.json({"rings": self.manager.list_rings()})
+        if path == "/api/rings" and method == "POST":
+            return await self._create_ring(body)
+        if path == "/api/station-types" and method == "GET":
+            return Response.json({"types": STATION_TYPES})
+
         if path == "/" and method == "GET":
             return Response(200, DASHBOARD_HTML, "text/html; charset=utf-8")
         if path == "/healthz" and method == "GET":
@@ -179,30 +215,41 @@ class ControlServer:
             return Response.json(self._agent_spec())
         if path == "/.well-known/ai-plugin.json" and method == "GET":
             return Response.json(self._plugin_manifest())
+        # Everything else is ring-scoped; unprefixed paths mean the default ring.
+        return await self._ring_route(self.bus, method, path, body)
+
+    async def _ring_route(self, ring: Any, method: str, path: str, body: bytes) -> Response:
+        """Handle an operation against one ring, prefixed or not."""
+        path = path.rstrip("/") or "/"
+
         if path == "/api/stations" and method == "GET":
-            return Response.json({"stations": self.bus.describe_stations()})
+            return Response.json({"stations": ring.describe_stations()})
+        if path == "/api/stations" and method == "POST":
+            return await self._add_station(ring, body)
         if path == "/api/status" and method == "GET":
-            return Response.json(self.bus.status())
+            return Response.json(ring.status())
         if path == "/api/metrics" and method == "GET":
-            return Response.json(self.bus.metrics.get_snapshot())
+            return Response.json(ring.metrics.get_snapshot())
         if path == "/api/tasks" and method == "GET":
-            return Response.json({"tasks": self.bus.list_tasks()})
+            return Response.json({"tasks": ring.list_tasks()})
         if path == "/api/inject" and method == "POST":
-            return await self._inject(body)
+            return await self._inject(ring, body)
 
         if path.startswith("/api/stations/"):
             rest = path[len("/api/stations/"):]
             if rest.endswith("/models") and method == "GET":
-                return await self._station_models(rest[: -len("/models")])
+                return await self._station_models(ring, rest[: -len("/models")])
             if rest and method == "POST":
-                return await self._set_station_model(rest, body)
+                return await self._set_station_model(ring, rest, body)
+            if rest and method == "DELETE":
+                return await self._remove_station(ring, rest)
 
         if path.startswith("/api/tasks/"):
             rest = path[len("/api/tasks/"):]
             if rest.endswith("/snapshot") and method == "POST":
-                return await self._snapshot(rest[: -len("/snapshot")])
+                return await self._snapshot(ring, rest[: -len("/snapshot")])
             if method == "GET":
-                detail = self.bus.get_task(rest)
+                detail = ring.get_task(rest)
                 if detail is None:
                     return Response.error("task not found", 404)
                 return Response.json(detail)
@@ -212,7 +259,7 @@ class ControlServer:
     # ------------------------------------------------------------------
     # Endpoints
     # ------------------------------------------------------------------
-    async def _inject(self, body: bytes) -> Response:
+    async def _inject(self, bus: Any, body: bytes) -> Response:
         try:
             payload = json.loads(body or b"{}")
         except json.JSONDecodeError:
@@ -230,20 +277,20 @@ class ControlServer:
 
         overrides = payload.get("overrides") or {}
         if overrides:
-            problems = self.bus.validate_overrides(overrides)
+            problems = bus.validate_overrides(overrides)
             if problems:
                 return Response.json(
                     {"error": "invalid overrides", "problems": problems}, 400
                 )
 
         station = payload.get("station") or (
-            self.bus.ring_order[0] if self.bus.ring_order else None
+            bus.ring_order[0] if bus.ring_order else None
         )
         if station is None:
             return Response.error("bus has no stations configured", 400)
-        if station not in self.bus.stations:
+        if station not in bus.stations:
             return Response.error(
-                f"unknown station '{station}'; ring has {', '.join(self.bus.ring_order)}", 400
+                f"unknown station '{station}'; ring has {', '.join(bus.ring_order)}", 400
             )
 
         task = RingTask(
@@ -251,13 +298,13 @@ class ControlServer:
             next_station=station,
             overrides=overrides,
         )
-        await self.bus.inject_task(task)
+        await bus.inject_task(task)
         return Response.json({"task_id": str(task.task_id), "next_station": task.next_station}, 202)
 
-    async def _station_models(self, name: str) -> Response:
+    async def _station_models(self, bus: Any, name: str) -> Response:
         """What this station's endpoint can run, for the dashboard's picker."""
         try:
-            models = await self.bus.station_models(name)
+            models = await bus.station_models(name)
         except LookupError as exc:
             return Response.error(str(exc), 404)
         except Exception as exc:
@@ -265,7 +312,7 @@ class ControlServer:
             return Response.json(
                 {"station": name, "models": [], "error": f"endpoint unreachable: {exc}"}, 200
             )
-        station = self.bus.stations.get(name)
+        station = bus.stations.get(name)
         return Response.json({
             "station": name,
             "models": models,
@@ -273,7 +320,7 @@ class ControlServer:
             "allowed_models": getattr(station, "allowed_models", None),
         })
 
-    async def _set_station_model(self, name: str, body: bytes) -> Response:
+    async def _set_station_model(self, bus: Any, name: str, body: bytes) -> Response:
         try:
             payload = json.loads(body or b"{}")
         except json.JSONDecodeError:
@@ -282,7 +329,7 @@ class ControlServer:
             return Response.error("body must be {\"model\": \"<model-id>\"}", 400)
 
         try:
-            previous = self.bus.set_station_model(name, payload["model"])
+            previous = bus.set_station_model(name, payload["model"])
         except LookupError as exc:
             return Response.error(str(exc), 404)
         except ValueError as exc:
@@ -294,8 +341,138 @@ class ControlServer:
             "scope": "runtime only; irb.yaml is restored on restart",
         })
 
-    async def _snapshot(self, task_id: str) -> Response:
-        task = await self.bus.snapshot_task(task_id)
+    # ------------------------------------------------------------------
+    # Rings
+    # ------------------------------------------------------------------
+    def _ring_summary(self, ring: Any) -> dict[str, Any]:
+        status = ring.status()
+        return {
+            "ring_id": ring.ring_id,
+            "name": ring.name,
+            "running": ring.running,
+            "is_default": ring.ring_id == "default",
+            "created_at": ring.created_at,
+            "uptime_seconds": status["uptime_seconds"],
+            "station_count": len(ring.ring_order),
+            "ring_order": ring.ring_order,
+            "station_types": [
+                (ring.config.stations.get(n) or {}).get("type", "unknown") for n in ring.ring_order
+            ],
+            "queue_depth": status["queue_depth"],
+            "in_flight": status["in_flight"],
+            "total_tasks_ever": status["total_tasks_ever"],
+            "tasks_by_status": status["tasks_by_status"],
+        }
+
+    def _ring_detail(self, ring: Any) -> dict[str, Any]:
+        detail = self._ring_summary(ring)
+        detail["stations"] = ring.describe_stations()
+        detail["max_turns"] = ring.bus_config.max_turns
+        return detail
+
+    async def _create_ring(self, body: bytes) -> Response:
+        if self.manager is None:
+            return Response.error("this runtime hosts a single ring", 400)
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return Response.error("invalid JSON body", 400)
+        if not isinstance(payload, dict):
+            return Response.error("body must be a JSON object", 400)
+
+        name = payload.get("name")
+        stations = payload.get("stations")
+        ring_order = payload.get("ring_order")
+        if not isinstance(name, str) or not name.strip():
+            return Response.error("'name' must be a non-empty string", 400)
+        if not isinstance(stations, dict) or not stations:
+            return Response.error("'stations' must be a non-empty object", 400)
+        if not isinstance(ring_order, list) or len(ring_order) < 2:
+            return Response.error("'ring_order' must list at least two stations", 400)
+
+        problems: list[str] = []
+        for station_name, spec in stations.items():
+            problems += [f"{station_name}: {p}" for p in validate_spec(spec)]
+        if problems:
+            return Response.json({"error": "invalid stations", "problems": problems}, 400)
+
+        try:
+            ring = await self.manager.create(
+                name=name.strip(),
+                stations=stations,
+                ring_order=ring_order,
+                bus=payload.get("bus"),
+                ring_id=payload.get("ring_id"),
+            )
+        except StationBuildError as exc:
+            return Response.error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("ring_create_failed", error=str(exc))
+            return Response.error(f"could not create ring: {exc}", 400)
+        return Response.json(self._ring_detail(ring), 201)
+
+    async def _decommission_ring(self, ring_id: str) -> Response:
+        if self.manager is None:
+            return Response.error("this runtime hosts a single ring", 400)
+        try:
+            await self.manager.decommission(ring_id)
+        except LookupError as exc:
+            return Response.error(str(exc), 404)
+        except ValueError as exc:
+            return Response.error(str(exc), 400)
+        return Response.json({"ring_id": ring_id, "decommissioned": True})
+
+    async def _add_station(self, ring: Any, body: bytes) -> Response:
+        """Add a process to a ring — the dashboard's + button."""
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return Response.error("invalid JSON body", 400)
+        if not isinstance(payload, dict):
+            return Response.error("body must be a JSON object", 400)
+
+        name = payload.get("name")
+        spec = payload.get("spec") or {
+            k: v for k, v in payload.items() if k not in ("name", "position")
+        }
+        if not isinstance(name, str) or not name.strip():
+            return Response.error("'name' must be a non-empty string", 400)
+
+        problems = validate_spec(spec)
+        if problems:
+            return Response.json({"error": "invalid station", "problems": problems}, 400)
+
+        position = payload.get("position")
+        if position is not None and not isinstance(position, int):
+            return Response.error("'position' must be an integer index", 400)
+
+        try:
+            index = ring.add_station(name.strip(), spec, position)
+        except StationBuildError as exc:
+            return Response.error(str(exc), 400)
+        except Exception as exc:
+            logger.exception("station_add_failed", error=str(exc))
+            return Response.error(f"could not add station: {exc}", 400)
+
+        if self.manager is not None:
+            self.manager.save()
+        return Response.json(
+            {"station": name.strip(), "position": index, "ring_order": ring.ring_order}, 201
+        )
+
+    async def _remove_station(self, ring: Any, name: str) -> Response:
+        try:
+            ring.remove_station(name)
+        except LookupError as exc:
+            return Response.error(str(exc), 404)
+        except StationBuildError as exc:
+            return Response.error(str(exc), 400)
+        if self.manager is not None:
+            self.manager.save()
+        return Response.json({"station": name, "removed": True, "ring_order": ring.ring_order})
+
+    async def _snapshot(self, bus: Any, task_id: str) -> Response:
+        task = await bus.snapshot_task(task_id)
         if task is None:
             return Response.error("task not found", 404)
         return Response.json({"task_id": task_id, "status": task.status.value})

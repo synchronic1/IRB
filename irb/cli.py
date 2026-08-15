@@ -16,6 +16,8 @@ import typer
 
 from .config import RingConfig, load_config
 from .core import RingBus
+from .factory import build_station
+from .manager import RingManager
 from .server import ControlServer
 
 app = typer.Typer(help="Inference Ring Bus (IRB) — always-on AI runtime")
@@ -68,97 +70,18 @@ def _configure_logging(config: RingConfig) -> None:
 
 
 def _build_stations(bus: RingBus, config: RingConfig) -> None:
-    """Instantiate and register all stations from config."""
-    from .plugins.guards import (
-        ConvergenceGuardStation,
-        InputGuardStation,
-        OutputGuardStation,
-    )
-    from .plugins.judge import JudgeStation
-    from .plugins.llm import LLMStation
-    from .plugins.tool import ToolStation
-    from .rsi import RSIStation
+    """Instantiate and register all stations from config.
 
+    Delegates to the shared factory so a ring assembled at boot and one
+    composed at runtime go through the same code path.
+    """
     for station_name in config.ring_topology:
         raw = config.get_station_config(station_name)
         if raw is None:
             logger.warning("station_config_missing", name=station_name)
             continue
-
-        stype = raw.get("type")
         try:
-            if stype == "llm":
-                bus.register_station(
-                    LLMStation(
-                        name=station_name,
-                        endpoint=raw["endpoint"],
-                        model=raw["model"],
-                        temperature=raw.get("temperature", 0.7),
-                        max_tokens=raw.get("max_tokens", 2048),
-                        timeout=raw.get("timeout", 60),
-                        api_key_env=raw.get("api_key_env"),
-                        # The payload is overwritten every lap, so the system
-                        # prompt is the only instruction that survives more
-                        # than one pass through the ring.
-                        system_prompt=raw.get("system_prompt"),
-                        allowed_models=raw.get("allowed_models"),
-                    )
-                )
-            elif stype == "judge":
-                bus.register_station(
-                    JudgeStation(
-                        name=station_name,
-                        endpoint=raw["endpoint"],
-                        model=raw["model"],
-                        criteria=raw.get("criteria"),
-                        timeout=raw.get("timeout", 45),
-                        api_key_env=raw.get("api_key_env"),
-                        allowed_models=raw.get("allowed_models"),
-                    )
-                )
-            elif stype == "tool":
-                bus.register_station(
-                    ToolStation(
-                        name=station_name,
-                        module=raw["module"],
-                        function=raw["function"],
-                        timeout=raw.get("timeout", 30),
-                    )
-                )
-            elif stype == "input_validation":
-                bus.register_station(
-                    InputGuardStation(
-                        name=station_name,
-                        validators=raw.get("validators"),
-                    )
-                )
-            elif stype == "output_validation":
-                bus.register_station(
-                    OutputGuardStation(
-                        name=station_name,
-                        validators=raw.get("validators"),
-                    )
-                )
-            elif stype == "convergence":
-                bus.register_station(
-                    ConvergenceGuardStation(
-                        name=station_name,
-                        stable_turns=raw.get("stable_turns", 2),
-                    )
-                )
-            elif stype == "rsi":
-                bus.register_station(
-                    RSIStation(
-                        name=station_name,
-                        endpoint=raw.get("endpoint"),
-                        model=raw.get("model"),
-                        mutation_strategies=raw.get("mutation_strategies"),
-                        max_mutations=raw.get("max_mutations_per_task", 5),
-                        api_key_env=raw.get("api_key_env"),
-                    )
-                )
-            else:
-                logger.warning("unknown_station_type", name=station_name, type=stype)
+            bus.register_station(build_station(station_name, raw))
         except Exception as exc:
             logger.error("station_registration_failed", name=station_name, error=str(exc))
             raise typer.Exit(1) from exc
@@ -183,9 +106,12 @@ def run(
     logger.info("irb_starting", config=str(config))
 
     async def _serve() -> None:
-        # The bus loop and the control plane share one event loop. Without the
-        # server the bus is unreachable — nothing can inject into it.
-        bus_task = asyncio.create_task(bus.run(), name="ring_bus")
+        # One runtime hosts many rings. The one from irb.yaml is `default`;
+        # rings created at runtime are restored from the state file beside it.
+        manager = RingManager(state_path=Path(cfg.store.path).parent / "rings.json")
+        await manager.register(bus, start=True)
+        await manager.restore()
+
         server: ControlServer | None = None
         if cfg.server.enabled:
             server = ControlServer(
@@ -193,14 +119,17 @@ def run(
                 host=cfg.server.host,
                 port=cfg.server.port,
                 metrics_path=cfg.metrics.path,
+                manager=manager,
             )
             await server.start()
         try:
-            await bus_task
+            # The default ring's loop keeps the process alive; the others run
+            # alongside it under the manager.
+            await manager._tasks[bus.ring_id]
         finally:
             if server is not None:
                 await server.stop()
-            await bus.checkpoint_manager.close()
+            await manager.shutdown()
 
     asyncio.run(_serve())
 

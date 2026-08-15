@@ -162,6 +162,38 @@ DASHBOARD_HTML = """<!doctype html>
     padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
   }
   a { color: var(--accent); }
+
+  .rings-head { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; }
+  .rings-head h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .rings { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); margin-bottom: 22px; }
+  .ring-card { cursor: pointer; position: relative; }
+  .ring-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .ring-card .rc-head { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .ring-card .rc-name { font-weight: 600; font-size: 14px; }
+  .ring-card .rc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--idle); flex: none; }
+  .ring-card.live .rc-dot { background: var(--pass); }
+  .ring-card .rc-meta { font-size: 12px; color: var(--muted); }
+  .ring-card .rc-flow {
+    margin-top: 8px; font-family: ui-monospace, Menlo, monospace; font-size: 10px;
+    color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .ring-card .rc-kill {
+    position: absolute; top: 10px; right: 10px; background: none; border: 0; padding: 2px 6px;
+    color: var(--muted); font-size: 15px; line-height: 1; cursor: pointer; border-radius: 6px;
+  }
+  .ring-card .rc-kill:hover { color: var(--fail); background: color-mix(in srgb, var(--fail) 12%, transparent); }
+
+  .head-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  button.icon {
+    width: 28px; height: 28px; padding: 0; border-radius: 8px; font-size: 17px; line-height: 1;
+    background: transparent; color: var(--muted); border: 1px solid var(--border); font-weight: 400;
+  }
+  button.icon:hover { border-color: var(--accent); color: var(--accent); filter: none; }
+
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .field .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .req { color: var(--fail); }
 </style>
 </head>
 <body>
@@ -173,12 +205,21 @@ DASHBOARD_HTML = """<!doctype html>
     <span class="pill" id="stamp"></span>
   </header>
 
+  <div class="rings-head">
+    <h2 style="margin:0">Rings</h2>
+    <button class="ghost" id="new-ring">+ New ring</button>
+  </div>
+  <div class="grid rings" id="rings"></div>
+
   <div class="grid stats" id="stats"></div>
 
   <div class="grid cols">
     <div>
       <div class="card" style="margin-bottom:16px">
-        <h2>Ring topology</h2>
+        <div class="head-row">
+          <h2 style="margin:0">Ring topology <span class="note" id="ring-name"></span></h2>
+          <button class="icon" id="add-station" title="Add a process to this ring">+</button>
+        </div>
         <svg id="ring" viewBox="0 0 320 260" role="img" aria-label="Ring topology"></svg>
         <ol class="legend" id="legend"></ol>
         <p class="note" style="margin:12px 0 0">
@@ -228,9 +269,61 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="row" style="margin-top:16px"><button class="ghost" id="station-close">Close</button></div>
 </dialog>
 
+<dialog id="add-dialog">
+  <h2>Add a process</h2>
+  <div class="field">
+    <label for="new-name">Station name <span class="req">*</span></label>
+    <input id="new-name" placeholder="e.g. lint_step">
+  </div>
+  <div class="field">
+    <label for="new-type">Process type</label>
+    <select id="new-type"></select>
+    <div class="hint" id="type-help"></div>
+  </div>
+  <div id="type-fields"></div>
+  <div class="field">
+    <label for="new-position">Position in ring</label>
+    <select id="new-position"></select>
+  </div>
+  <div class="row" style="margin-top:14px">
+    <button id="add-confirm">Add to ring</button>
+    <button class="ghost" id="add-cancel">Cancel</button>
+  </div>
+  <div class="note" id="add-note"></div>
+</dialog>
+
+<dialog id="ring-dialog">
+  <h2>New ring</h2>
+  <p class="note" style="margin:0 0 12px">
+    Starts from a minimal ring you can extend with + afterwards.
+  </p>
+  <div class="field">
+    <label for="ring-name">Name <span class="req">*</span></label>
+    <input id="ring-name-input" placeholder="e.g. spec-refiner">
+  </div>
+  <div class="field">
+    <label for="ring-endpoint">Model endpoint</label>
+    <input id="ring-endpoint" placeholder="http://192.168.1.214:4000/v1">
+  </div>
+  <div class="field">
+    <label for="ring-model">Model</label>
+    <input id="ring-model" placeholder="muse">
+  </div>
+  <div class="row" style="margin-top:14px">
+    <button id="ring-confirm">Create ring</button>
+    <button class="ghost" id="ring-cancel">Cancel</button>
+  </div>
+  <div class="note" id="ring-note"></div>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let ringOrder = [];
+// Every ring-scoped request goes through here, so switching rings switches
+// what the whole dashboard is looking at.
+let currentRing = "default";
+let stationTypes = {};
+const api = (p) => `/api/rings/${encodeURIComponent(currentRing)}${p}`;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
@@ -313,7 +406,7 @@ async function openStationPicker(name) {
   $("station-body").innerHTML = `<h2>${esc(name)}</h2><p class="note">Loading models…</p>`;
   $("station-dialog").showModal();
   try {
-    const res = await fetch(`/api/stations/${encodeURIComponent(name)}/models`);
+    const res = await fetch(api(`/api/stations/${encodeURIComponent(name)}/models`));
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "could not load models");
 
@@ -345,7 +438,7 @@ async function openStationPicker(name) {
         apply.disabled = true;
         $("apply-note").textContent = "applying…";
         try {
-          const r = await fetch(`/api/stations/${encodeURIComponent(name)}`, {
+          const r = await fetch(api(`/api/stations/${encodeURIComponent(name)}`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ model }),
@@ -406,12 +499,175 @@ function renderTasks(tasks) {
 
 let stationIndex = [];
 
+// --- Rings ---------------------------------------------------------------
+function renderRings(rings) {
+  $("rings").innerHTML = rings.map(r => `
+    <div class="card ring-card ${r.running ? "live" : ""} ${r.ring_id === currentRing ? "active" : ""}"
+         data-ring="${esc(r.ring_id)}" tabindex="0" role="button">
+      ${r.is_default ? "" : `<button class="rc-kill" data-kill="${esc(r.ring_id)}"
+                                     title="Decommission this ring">&times;</button>`}
+      <div class="rc-head">
+        <span class="rc-dot"></span>
+        <span class="rc-name">${esc(r.name)}</span>
+      </div>
+      <div class="rc-meta">
+        ${r.station_count} stations · ${r.total_tasks_ever} tasks ·
+        ${r.in_flight} in flight${r.is_default ? " · from irb.yaml" : ""}
+      </div>
+      <div class="rc-flow">${esc(r.ring_order.join(" → "))}</div>
+    </div>`).join("");
+}
+
+$("rings").addEventListener("click", async (ev) => {
+  const kill = ev.target.closest("[data-kill]");
+  if (kill) {
+    ev.stopPropagation();
+    const id = kill.dataset.kill;
+    if (!confirm(`Decommission ring "${id}"? Its in-flight tasks are discarded.`)) return;
+    const res = await fetch(`/api/rings/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok && currentRing === id) currentRing = "default";
+    refresh();
+    return;
+  }
+  const card = ev.target.closest("[data-ring]");
+  if (card) { currentRing = card.dataset.ring; refresh(); }
+});
+
+// --- Add a process to the ring -------------------------------------------
+function renderTypeFields(type) {
+  const spec = stationTypes[type];
+  $("type-help").textContent = spec ? spec.description : "";
+  $("type-fields").innerHTML = (spec ? spec.fields : []).map(f => {
+    const val = f.default === undefined ? "" :
+      (Array.isArray(f.default) ? f.default.join(", ") : f.default);
+    const control = f.type === "text"
+      ? `<textarea data-field="${esc(f.name)}" style="min-height:56px"></textarea>`
+      : `<input data-field="${esc(f.name)}" value="${esc(val)}">`;
+    return `<div class="field">
+      <label>${esc(f.name)}${f.required ? ' <span class="req">*</span>' : ""}</label>
+      ${control}
+      ${f.help ? `<div class="hint">${esc(f.help)}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+function collectSpec(type) {
+  const spec = { type };
+  (stationTypes[type] ? stationTypes[type].fields : []).forEach(f => {
+    const el = document.querySelector(`[data-field="${f.name}"]`);
+    if (!el) return;
+    const raw = el.value.trim();
+    if (!raw) return;
+    if (f.type === "number") spec[f.name] = Number(raw);
+    else if (f.type === "list") spec[f.name] = raw.split(",").map(s => s.trim()).filter(Boolean);
+    else spec[f.name] = raw;
+  });
+  return spec;
+}
+
+async function openAddStation() {
+  if (!Object.keys(stationTypes).length) {
+    stationTypes = (await fetch("/api/station-types").then(r => r.json())).types || {};
+  }
+  $("new-type").innerHTML = Object.entries(stationTypes)
+    .map(([k, v]) => `<option value="${esc(k)}">${esc(v.label)} (${esc(k)})</option>`).join("");
+  $("new-position").innerHTML = ringOrder
+    .map((n, i) => `<option value="${i}">before ${esc(n)}</option>`).join("") +
+    `<option value="${ringOrder.length}" selected>at the end</option>`;
+  $("new-name").value = "";
+  $("add-note").textContent = "";
+  renderTypeFields($("new-type").value);
+  $("add-dialog").showModal();
+}
+
+$("add-station").addEventListener("click", openAddStation);
+$("new-type").addEventListener("change", (ev) => renderTypeFields(ev.target.value));
+$("add-cancel").addEventListener("click", () => $("add-dialog").close());
+
+$("add-confirm").addEventListener("click", async () => {
+  const name = $("new-name").value.trim();
+  if (!name) { $("add-note").textContent = "a station name is required"; return; }
+  const body = {
+    name,
+    spec: collectSpec($("new-type").value),
+    position: Number($("new-position").value),
+  };
+  $("add-confirm").disabled = true;
+  $("add-note").textContent = "adding…";
+  try {
+    const res = await fetch(api("/api/stations"), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error((out.problems || [out.error]).join("; "));
+    $("add-dialog").close();
+    refresh();
+  } catch (e) {
+    $("add-note").textContent = "error: " + e.message;
+  } finally {
+    $("add-confirm").disabled = false;
+  }
+});
+
+// --- Create a ring -------------------------------------------------------
+$("new-ring").addEventListener("click", () => {
+  $("ring-name-input").value = "";
+  $("ring-note").textContent = "";
+  $("ring-dialog").showModal();
+});
+$("ring-cancel").addEventListener("click", () => $("ring-dialog").close());
+
+$("ring-confirm").addEventListener("click", async () => {
+  const name = $("ring-name-input").value.trim();
+  const endpoint = $("ring-endpoint").value.trim();
+  const model = $("ring-model").value.trim();
+  if (!name) { $("ring-note").textContent = "a name is required"; return; }
+  if (!endpoint || !model) {
+    $("ring-note").textContent = "an endpoint and model are required"; return;
+  }
+  const body = {
+    name,
+    ring_order: ["input_guard", "model_a", "convergence_guard", "output_guard"],
+    stations: {
+      input_guard: { type: "input_validation" },
+      model_a: { type: "llm", endpoint, model },
+      convergence_guard: { type: "convergence" },
+      output_guard: { type: "output_validation" },
+    },
+  };
+  $("ring-confirm").disabled = true;
+  $("ring-note").textContent = "creating…";
+  try {
+    const res = await fetch("/api/rings", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+    });
+    const out = await res.json();
+    if (!res.ok) throw new Error((out.problems || [out.error]).join("; "));
+    currentRing = out.ring_id;
+    $("ring-dialog").close();
+    refresh();
+  } catch (e) {
+    $("ring-note").textContent = "error: " + e.message;
+  } finally {
+    $("ring-confirm").disabled = false;
+  }
+});
+
 async function refresh() {
   try {
+    const rings = (await fetch("/api/rings").then(r => r.json())).rings || [];
+    // A ring can vanish underneath us if another client decommissions it.
+    if (rings.length && !rings.some(r => r.ring_id === currentRing)) {
+      currentRing = rings[0].ring_id;
+    }
+    renderRings(rings);
+    const active = rings.find(r => r.ring_id === currentRing);
+    $("ring-name").textContent = active ? `· ${active.name}` : "";
+
     const [s, t, st] = await Promise.all([
-      fetch("/api/status").then(r => r.json()),
-      fetch("/api/tasks").then(r => r.json()),
-      fetch("/api/stations").then(r => r.json()),
+      fetch(api("/api/status")).then(r => r.json()),
+      fetch(api("/api/tasks")).then(r => r.json()),
+      fetch(api("/api/stations")).then(r => r.json()),
     ]);
     stationIndex = st.stations || [];
     $("state").textContent = s.running ? "running" : "stopped";
@@ -517,7 +773,7 @@ $("inject").addEventListener("submit", async (ev) => {
   $("go").disabled = true;
   $("note").textContent = "injecting…";
   try {
-    const res = await fetch("/api/inject", {
+    const res = await fetch(api("/api/inject"), {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const data = await res.json();
@@ -539,7 +795,7 @@ $("inject").addEventListener("submit", async (ev) => {
 $("tasks").addEventListener("click", async (ev) => {
   const row = ev.target.closest("tr");
   if (!row) return;
-  const res = await fetch("/api/tasks/" + row.dataset.id);
+  const res = await fetch(api("/api/tasks/" + row.dataset.id));
   if (!res.ok) return;
   const t = await res.json();
   const hist = (t.history || []).map(h => `

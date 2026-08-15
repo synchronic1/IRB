@@ -43,6 +43,9 @@ class Checkpoint(BaseModel):
     verdict: Verdict
     reason: str | None = None
     retry_station: str | None = None
+    # Quality signal from a scoring station, 0.0–1.0. The bus watches this to
+    # detect a task that is circulating without getting better.
+    score: float | None = None
     # Optional hash of the task payload at this checkpoint
     payload_hash: str | None = None
 
