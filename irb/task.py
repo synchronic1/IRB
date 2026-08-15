@@ -81,6 +81,11 @@ class RingTask(BaseModel):
     deadline: datetime | None = None
     status: TaskStatus = TaskStatus.CIRCULATING
 
+    # Per-task inference control: station name → {model, temperature, ...}.
+    # Stations fall back to their configured values for anything absent, so a
+    # caller can retarget one checkpoint's model without touching irb.yaml.
+    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
     # Internal tracking (not persisted directly)
     current_station_start: datetime | None = None
 

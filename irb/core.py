@@ -19,6 +19,41 @@ from .task import Checkpoint, OffRampedTask, RingTask, TaskStatus, Verdict
 
 logger = structlog.get_logger("irb.core")
 
+# What each built-in station does, keyed by class name. Surfaced in the
+# dashboard legend and the agent contract so the ring's vocabulary is
+# discoverable rather than folklore.
+STATION_ROLES = {
+    "InputGuardStation": (
+        "Validates a task as it enters the ring — shape and size checks. "
+        "Rejects malformed work before any inference is spent on it."
+    ),
+    "LLMStation": (
+        "Sends the task payload to a model and replaces the payload with the "
+        "reply. This is where inference happens, and where the payload is "
+        "consumed: only the system prompt survives a lap."
+    ),
+    "JudgeStation": (
+        "Scores the current payload against criteria and passes or fails it. "
+        "A FAIL sends the task back for another lap instead of off-ramping."
+    ),
+    "ConvergenceGuardStation": (
+        "Watches whether the payload has stopped changing. Stability across "
+        "the configured window is what lets a task leave the ring."
+    ),
+    "OutputGuardStation": (
+        "Final validation before a task off-ramps — the last gate between "
+        "circulation and delivery."
+    ),
+    "ToolStation": (
+        "Calls a Python function instead of a model. Deterministic work: "
+        "parsing, lookups, transforms."
+    ),
+    "RSIStation": (
+        "Recursive self-improvement. Mutates the task's own scaffolding — "
+        "prompt, tool plan, reflection — and re-inserts it for validation."
+    ),
+}
+
 
 class RingBus:
     """
@@ -366,6 +401,76 @@ class RingBus:
             "tick_interval_ms": self.bus_config.tick_interval_ms,
         }
 
+    def describe_stations(self) -> list[dict[str, Any]]:
+        """Describe each station: role, inference target, and what a caller may override.
+
+        This is the index behind both the dashboard legend and the agent
+        contract — it is derived from the live ring, so it cannot drift from
+        what the bus is actually running.
+        """
+        described = []
+        for name in self.ring_order:
+            station = self.stations.get(name)
+            kind = type(station).__name__ if station else "Unregistered"
+            entry: dict[str, Any] = {
+                "name": name,
+                "type": kind,
+                "role": STATION_ROLES.get(kind, "Custom station."),
+                "registered": station is not None,
+            }
+            if station is not None:
+                overridable = getattr(station, "OVERRIDABLE", ())
+                if overridable:
+                    entry["overridable"] = list(overridable)
+                if getattr(station, "model", None):
+                    entry["model"] = station.model
+                if getattr(station, "allowed_models", None):
+                    entry["allowed_models"] = station.allowed_models
+            described.append(entry)
+        return described
+
+    def validate_overrides(self, overrides: Any) -> list[str]:
+        """Return human-readable reasons the overrides are unusable, if any.
+
+        Checked at injection so a caller learns immediately, rather than the
+        task failing several stations into the ring.
+        """
+        if not isinstance(overrides, dict):
+            return ["'overrides' must be a JSON object keyed by station name"]
+
+        errors: list[str] = []
+        for station_name, settings in overrides.items():
+            station = self.stations.get(station_name)
+            if station is None:
+                errors.append(
+                    f"unknown station '{station_name}'; ring has {', '.join(self.ring_order)}"
+                )
+                continue
+            if not isinstance(settings, dict):
+                errors.append(f"overrides for '{station_name}' must be a JSON object")
+                continue
+
+            overridable = getattr(station, "OVERRIDABLE", ())
+            if not overridable:
+                errors.append(f"station '{station_name}' takes no inference overrides")
+                continue
+
+            for key, value in settings.items():
+                if key not in overridable:
+                    errors.append(
+                        f"'{station_name}.{key}' is not overridable; "
+                        f"allowed: {', '.join(overridable)}"
+                    )
+                    continue
+                if key == "model":
+                    allowed = getattr(station, "allowed_models", None)
+                    if allowed and value not in allowed:
+                        errors.append(
+                            f"model '{value}' is not permitted at '{station_name}'; "
+                            f"allowed: {', '.join(allowed)}"
+                        )
+        return errors
+
     def _task_summary(self, task: RingTask) -> dict[str, Any]:
         """Compact task view for list endpoints."""
         last = task.history[-1] if task.history else None
@@ -377,6 +482,7 @@ class RingBus:
             "content": task.payload.content,
             "created_at": task.created_at.isoformat(),
             "metadata": task.payload.metadata,
+            "overrides": task.overrides,
             "checkpoints": len(task.history),
             "last_verdict": last.verdict.value if last else None,
             "last_station": last.station if last else None,

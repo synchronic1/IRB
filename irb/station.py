@@ -5,7 +5,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from typing import Protocol
+from typing import Any, Protocol
 
 from .task import Checkpoint, RingTask
 
@@ -51,6 +51,14 @@ class AbstractStation(ABC):
     async def process(self, task: RingTask) -> Checkpoint:
         """Process the task and return a checkpoint verdict."""
         raise NotImplementedError
+
+    def _setting(self, task: RingTask, key: str, default: Any) -> Any:
+        """Read a per-task override for this station, else the configured value.
+
+        Lets a caller retarget the inference at one checkpoint — a different
+        model, temperature, or prompt — for a single task.
+        """
+        return (task.overrides.get(self.name) or {}).get(key, default)
 
     async def health(self) -> StationHealth:
         """Default health: always report healthy unless overridden."""

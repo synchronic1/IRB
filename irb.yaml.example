@@ -113,6 +113,12 @@ store:
 #     api_key_env: LITELLM_API_KEY             # only if the proxy needs a key
 #     system_prompt: |                         # survives every lap; see below
 #       Refine the text you are given. Return only the improved text.
+#     allowed_models: [muse, muse-glimmer]     # optional: bound per-task overrides
+#
+# A caller can retarget one station's inference for a single task by passing
+# `overrides` to POST /api/inject — see /llms.txt on a running bus. Setting
+# `allowed_models` restricts which models such an override may name. The
+# endpoint and credentials are never overridable.
 #
 # LiteLLM also accepts a provider-prefixed alias (openai/muse-glimmer);
 # both forms resolve to the same model.

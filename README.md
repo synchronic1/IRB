@@ -92,7 +92,66 @@ clients over it — point them elsewhere with `--url`.
 | GET | `/api/tasks/{id}` | One task with full checkpoint history |
 | POST | `/api/inject` | `{"content": "...", "station": null}` → task id |
 | POST | `/api/tasks/{id}/snapshot` | Pull a task out for human review |
+| GET | `/api/stations` | The ring, with each station's role and override rules |
+| GET | `/llms.txt` | Agent operating instructions, generated from the live ring |
+| GET | `/api/spec` | The same contract as JSON |
+| GET | `/.well-known/ai-plugin.json` | Discovery manifest |
 | GET | `/metrics` | Prometheus text exposition |
+
+## Agent interface
+
+Point an agent at `/llms.txt`. It is generated from the running bus, not
+written by hand, so the station names, models, and override rules it reads are
+the ones actually in effect. `/api/spec` is the same contract as JSON.
+
+### Choosing the model per injection
+
+`irb.yaml` sets each station's default model. A caller can retarget the
+inference at any individual checkpoint for one task, without touching config:
+
+```bash
+curl -X POST http://bus:9090/api/inject -H 'Content-Type: application/json' -d '{
+  "content": "# Spec: URL shortener\n- 7-char base62 codes",
+  "metadata": {"source": "agent", "ticket": "IRB-42"},
+  "overrides": {
+    "model_a": {"model": "muse", "system_prompt": "Refine this spec. Return only the spec."},
+    "judge":   {"model": "triage", "threshold": 0.5}
+  }
+}'
+```
+
+The resulting checkpoint records which model actually ran
+(`llm_response_generated (muse)`).
+
+What each station accepts is declared in `/api/stations`:
+
+| Station type | Overridable |
+|---|---|
+| `llm` | `model`, `temperature`, `max_tokens`, `system_prompt` |
+| `judge` | `model`, `criteria`, `threshold` |
+| guards, convergence | nothing — they run no inference |
+
+`endpoint` and credentials are deliberately not overridable: a caller may
+choose among models the server already reaches, not point it somewhere new.
+Restrict the choice further per station with `allowed_models`:
+
+```yaml
+model_a:
+  type: llm
+  endpoint: http://192.168.1.214:4000/v1
+  model: muse-glimmer
+  allowed_models: [muse, muse-glimmer]   # per-task override must be one of these
+```
+
+Overrides are validated at injection, so a bad station or model is a `400`
+with specific reasons rather than a failure several stations into the ring:
+
+```json
+{"error": "invalid overrides", "problems": [
+  "'model_a.endpoint' is not overridable; allowed: model, temperature, max_tokens, system_prompt",
+  "unknown station 'ghost'; ring has input_guard, model_a, judge, convergence_guard, output_guard"
+]}
+```
 
 Disable it with `server.enabled: false`; the bus then runs unreachable, which
 is only useful for embedding `RingBus` directly.

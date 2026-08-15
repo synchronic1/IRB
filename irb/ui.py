@@ -133,6 +133,25 @@ DASHBOARD_HTML = """<!doctype html>
     padding: 7px 0; border-bottom: 1px solid var(--border); font-size: 12px;
   }
   .empty { color: var(--muted); padding: 22px 10px; text-align: center; font-size: 13px; }
+
+  .legend { list-style: none; counter-reset: st; margin: 14px 0 0; padding: 12px 0 0;
+            border-top: 1px solid var(--border); }
+  .legend li { counter-increment: st; padding: 9px 0; border-bottom: 1px solid var(--border); }
+  .legend li:last-child { border-bottom: 0; }
+  .legend .head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .legend .num {
+    flex: none; width: 18px; height: 18px; border-radius: 50%; font-size: 10px;
+    display: inline-flex; align-items: center; justify-content: center; font-weight: 700;
+    background: var(--border); color: var(--muted);
+  }
+  .legend li.busy .num { background: var(--accent); color: #fff; }
+  .legend .name { font-family: ui-monospace, Menlo, monospace; font-size: 12px; font-weight: 600; }
+  .legend .kind { font-size: 11px; color: var(--muted); }
+  .legend .role { font-size: 12px; color: var(--muted); margin: 3px 0 0 26px; }
+  .legend .meta { font-size: 11px; color: var(--muted); margin: 4px 0 0 26px;
+                  font-family: ui-monospace, Menlo, monospace; }
+  .legend .meta b { color: var(--text); font-weight: 600; }
+  a { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -151,6 +170,10 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="card" style="margin-bottom:16px">
         <h2>Ring topology</h2>
         <svg id="ring" viewBox="0 0 320 260" role="img" aria-label="Ring topology"></svg>
+        <ol class="legend" id="legend"></ol>
+        <p class="note" style="margin:12px 0 0">
+          Agent contract: <a href="/llms.txt">/llms.txt</a> · <a href="/api/spec">/api/spec</a>
+        </p>
       </div>
       <div class="card">
         <h2>Inject task</h2>
@@ -246,6 +269,26 @@ function drawRing(order, occupancy) {
   svg.innerHTML = out;
 }
 
+function renderLegend(stations, occupancy) {
+  $("legend").innerHTML = stations.map((st, i) => {
+    const n = occupancy[st.name] || 0;
+    const bits = [];
+    if (st.model) bits.push(`model <b>${esc(st.model)}</b>`);
+    if (st.allowed_models) bits.push(`override limited to ${esc(st.allowed_models.join(", "))}`);
+    if (st.overridable) bits.push(`overridable: ${esc(st.overridable.join(", "))}`);
+    return `<li class="${n ? "busy" : ""}">
+      <div class="head">
+        <span class="num">${i + 1}</span>
+        <span class="name">${esc(st.name)}</span>
+        <span class="kind">${esc(st.type)}</span>
+        ${n ? `<span class="tag circulating">${n} here</span>` : ""}
+      </div>
+      <div class="role">${esc(st.role)}</div>
+      ${bits.length ? `<div class="meta">${bits.join(" · ")}</div>` : ""}
+    </li>`;
+  }).join("");
+}
+
 function renderStats(s) {
   const cells = [
     ["Queue depth", s.queue_depth],
@@ -272,12 +315,16 @@ function renderTasks(tasks) {
     </tr>`).join("");
 }
 
+let stationIndex = [];
+
 async function refresh() {
   try {
-    const [s, t] = await Promise.all([
+    const [s, t, st] = await Promise.all([
       fetch("/api/status").then(r => r.json()),
       fetch("/api/tasks").then(r => r.json()),
+      fetch("/api/stations").then(r => r.json()),
     ]);
+    stationIndex = st.stations || [];
     $("state").textContent = s.running ? "running" : "stopped";
     $("state").className = "pill " + (s.running ? "live" : "down");
     $("uptime").textContent = s.running ? "· up " + duration(s.uptime_seconds) : "";
@@ -295,6 +342,7 @@ async function refresh() {
     tasks.filter(x => x.status === "circulating")
          .forEach(x => { occupancy[x.next_station] = (occupancy[x.next_station] || 0) + 1; });
     drawRing(ringOrder, occupancy);
+    renderLegend(stationIndex, occupancy);
     renderTasks(tasks);
   } catch (e) {
     $("state").textContent = "unreachable";
@@ -416,6 +464,8 @@ $("tasks").addEventListener("click", async (ev) => {
       <span class="note">${t.turn_count} turns · ${t.checkpoints} checkpoints · next ${esc(t.next_station || "—")}</span>
     </div>
     <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(t.content)}</div>
+    ${Object.keys(t.overrides || {}).length ? `<h2 style="margin-top:16px">Inference overrides</h2>
+      <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(t.overrides, null, 2))}</div>` : ""}
     ${Object.keys(t.metadata || {}).length ? `<h2 style="margin-top:16px">Metadata</h2>
       <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(t.metadata, null, 2))}</div>` : ""}
     <h2 style="margin-top:16px">Checkpoint history</h2>

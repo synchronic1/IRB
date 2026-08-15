@@ -31,6 +31,7 @@ class LLMStation(AbstractStation):
         api_key: str | None = None,
         api_key_env: str | None = None,
         system_prompt: str | None = None,
+        allowed_models: list[str] | None = None,
     ) -> None:
         super().__init__(name)
         self.model = model
@@ -38,6 +39,8 @@ class LLMStation(AbstractStation):
         self.max_tokens = max_tokens
         self.timeout = timeout
         self.system_prompt = system_prompt
+        # When set, a per-task model override must name one of these.
+        self.allowed_models = list(allowed_models) if allowed_models else None
 
         # Resolve API key
         if api_key_env:
@@ -50,11 +53,19 @@ class LLMStation(AbstractStation):
             timeout=timeout,
         )
 
+    # Inference settings a caller may retarget per task.
+    OVERRIDABLE = ("model", "temperature", "max_tokens", "system_prompt")
+
     async def process(self, task: RingTask) -> Checkpoint:
         """Send task payload to LLM and update task with response."""
+        model = self._setting(task, "model", self.model)
+        temperature = self._setting(task, "temperature", self.temperature)
+        max_tokens = self._setting(task, "max_tokens", self.max_tokens)
+        system_prompt = self._setting(task, "system_prompt", self.system_prompt)
+
         messages: list[dict[str, str]] = []
-        if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": task.payload.content})
 
         try:
@@ -62,13 +73,14 @@ class LLMStation(AbstractStation):
                 "llm_request",
                 station=self.name,
                 task_id=str(task.task_id),
-                model=self.model,
+                model=model,
+                overridden=model != self.model,
             )
             response = await self.client.chat.completions.create(
-                model=self.model,
+                model=model,
                 messages=messages,  # type: ignore[arg-type]
-                temperature=self.temperature,
-                max_tokens=self.max_tokens,
+                temperature=temperature,
+                max_tokens=max_tokens,
             )
             output = response.choices[0].message.content or ""
             task.payload.content = output
@@ -76,7 +88,7 @@ class LLMStation(AbstractStation):
             return Checkpoint(
                 station=self.name,
                 verdict="PASS",
-                reason="llm_response_generated",
+                reason=f"llm_response_generated ({model})",
                 payload_hash=task.compute_hash(),
             )
         except Exception as exc:

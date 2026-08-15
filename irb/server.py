@@ -173,6 +173,14 @@ class ControlServer:
             return Response.json({"ok": True, "running": self.bus.running})
         if path == self.metrics_path.rstrip("/") and method == "GET":
             return Response(200, self._prometheus_text(), "text/plain; version=0.0.4")
+        if path == "/llms.txt" and method == "GET":
+            return Response(200, self._agent_instructions(), "text/plain; charset=utf-8")
+        if path == "/api/spec" and method == "GET":
+            return Response.json(self._agent_spec())
+        if path == "/.well-known/ai-plugin.json" and method == "GET":
+            return Response.json(self._plugin_manifest())
+        if path == "/api/stations" and method == "GET":
+            return Response.json({"stations": self.bus.describe_stations()})
         if path == "/api/status" and method == "GET":
             return Response.json(self.bus.status())
         if path == "/api/metrics" and method == "GET":
@@ -213,15 +221,28 @@ class ControlServer:
         if not isinstance(metadata, dict):
             return Response.error("'metadata' must be a JSON object", 400)
 
+        overrides = payload.get("overrides") or {}
+        if overrides:
+            problems = self.bus.validate_overrides(overrides)
+            if problems:
+                return Response.json(
+                    {"error": "invalid overrides", "problems": problems}, 400
+                )
+
         station = payload.get("station") or (
             self.bus.ring_order[0] if self.bus.ring_order else None
         )
         if station is None:
             return Response.error("bus has no stations configured", 400)
+        if station not in self.bus.stations:
+            return Response.error(
+                f"unknown station '{station}'; ring has {', '.join(self.bus.ring_order)}", 400
+            )
 
         task = RingTask(
             payload=TaskPayload(content=content, metadata=metadata),
             next_station=station,
+            overrides=overrides,
         )
         await self.bus.inject_task(task)
         return Response.json({"task_id": str(task.task_id), "next_station": task.next_station}, 202)
@@ -231,6 +252,178 @@ class ControlServer:
         if task is None:
             return Response.error("task not found", 404)
         return Response.json({"task_id": task_id, "status": task.status.value})
+
+    # ------------------------------------------------------------------
+    # Agent interface
+    # ------------------------------------------------------------------
+    def _agent_instructions(self) -> str:
+        """Plain-text operating instructions for an agent, at /llms.txt.
+
+        Generated from the live ring rather than written by hand, so the
+        station names, models, and override rules an agent reads are the ones
+        the bus is actually running.
+        """
+        stations = self.bus.describe_stations()
+        status = self.bus.status()
+
+        lines = [
+            "# Inference Ring Bus",
+            "",
+            "An always-on runtime. You inject a task; it circulates through the",
+            "stations below, lap after lap, and only leaves when a checkpoint",
+            "validator says it is done or it hits the turn limit.",
+            "",
+            "## Before you inject: two things that surprise people",
+            "",
+            "1. An LLM station REPLACES the task payload with its own reply. Your",
+            "   injected text is consumed on its first pass. On the next lap the",
+            "   model receives its own previous output, not your request. Put any",
+            "   instruction that must survive into a `system_prompt` override.",
+            "2. The ring refines an artifact until it stops changing. Frame work as",
+            "   'here is a draft, improve it', not 'answer this question'.",
+            "",
+            "## Inject",
+            "",
+            "  POST /api/inject",
+            "  Content-Type: application/json",
+            "",
+            "  {",
+            '    "content":  "<the task text, or a whole spec document>",',
+            '    "station":  "<optional entry station; defaults to the first>",',
+            '    "metadata": {"any": "json object, echoed back on the task"},',
+            '    "overrides": {"<station>": {"<setting>": <value>}}',
+            "  }",
+            "",
+            "  → 202 {\"task_id\": \"...\", \"next_station\": \"...\"}",
+            "  → 400 {\"error\": \"...\", \"problems\": [...]} if anything is wrong",
+            "",
+            "Overrides are validated at injection, so a bad model name fails here",
+            "rather than several stations into the ring.",
+            "",
+            "## Stations in this ring",
+            "",
+        ]
+
+        for entry in stations:
+            lines.append(f"### {entry['name']} ({entry['type']})")
+            lines.append(f"{entry['role']}")
+            if entry.get("model"):
+                lines.append(f"Model: {entry['model']}")
+            if entry.get("allowed_models"):
+                lines.append(f"Model override restricted to: {', '.join(entry['allowed_models'])}")
+            if entry.get("overridable"):
+                lines.append(f"Overridable per task: {', '.join(entry['overridable'])}")
+            else:
+                lines.append("Takes no inference overrides.")
+            lines.append("")
+
+        first_llm = next(
+            (e for e in stations if e.get("overridable") and "system_prompt" in e["overridable"]),
+            None,
+        )
+        if first_llm:
+            lines += [
+                "## Worked example",
+                "",
+                "Circulate a spec, run this lap on a specific model, and keep the",
+                "instruction alive across laps:",
+                "",
+                "  curl -X POST $BASE/api/inject -H 'Content-Type: application/json' -d '{",
+                '    "content": "# Spec: URL shortener\\n- 7-char base62 codes\\n...",',
+                '    "metadata": {"source": "agent", "ticket": "IRB-42"},',
+                '    "overrides": {',
+                f'      "{first_llm["name"]}": {{',
+                f'        "model": "{first_llm.get("model", "<model>")}",',
+                '        "system_prompt": "Refine this spec. Return only the spec."',
+                "      }",
+                "    }",
+                "  }'",
+                "",
+            ]
+
+        lines += [
+            "## Read back",
+            "",
+            "  GET /api/spec            this contract, as JSON",
+            "  GET /api/stations        the ring, with per-station override rules",
+            "  GET /api/status          queue depth, in-flight, uptime, task counts",
+            "  GET /api/tasks           recent tasks, newest first",
+            "  GET /api/tasks/{id}      one task with full checkpoint history",
+            "  POST /api/tasks/{id}/snapshot   pull a task out for human review",
+            "  GET /metrics             Prometheus text",
+            "",
+            "## Limits",
+            "",
+            f"  max_turns          {status['max_turns']} laps before a task is forced off the ring",
+            f"  tick_interval_ms   {status['tick_interval_ms']}",
+            f"  request body       {MAX_BODY_BYTES // (1024 * 1024)}MB",
+            "",
+            "Poll GET /api/tasks/{id}; a task is finished when status is",
+            "'off_ramped' (converged or hit the turn limit) or 'human_review'.",
+            "",
+        ]
+        return "\n".join(lines)
+
+    def _agent_spec(self) -> dict[str, Any]:
+        """Machine-readable contract at /api/spec."""
+        status = self.bus.status()
+        return {
+            "name": "Inference Ring Bus",
+            "description": (
+                "Always-on runtime where tasks circulate through model and validator "
+                "stations until a checkpoint validator releases them."
+            ),
+            "instructions_url": "/llms.txt",
+            "semantics": {
+                "payload_is_consumed": (
+                    "An LLM station replaces task.payload.content with its reply, so "
+                    "injected text survives only its first pass. Use a system_prompt "
+                    "override for instructions that must persist across laps."
+                ),
+                "exit_conditions": ["convergence", "max_turns", "human_review"],
+            },
+            "ring_order": self.bus.ring_order,
+            "stations": self.bus.describe_stations(),
+            "limits": {
+                "max_turns": status["max_turns"],
+                "tick_interval_ms": status["tick_interval_ms"],
+                "max_request_bytes": MAX_BODY_BYTES,
+            },
+            "endpoints": [
+                {"method": "POST", "path": "/api/inject",
+                 "body": {
+                     "content": "string, required",
+                     "station": "string, optional entry station",
+                     "metadata": "object, optional",
+                     "overrides": "object, optional: {station: {setting: value}}",
+                 },
+                 "returns": "202 {task_id, next_station}"},
+                {"method": "GET", "path": "/api/stations", "returns": "{stations: [...]}"},
+                {"method": "GET", "path": "/api/status", "returns": "bus status"},
+                {"method": "GET", "path": "/api/tasks", "returns": "{tasks: [...]}"},
+                {"method": "GET", "path": "/api/tasks/{id}", "returns": "task with history"},
+                {"method": "POST", "path": "/api/tasks/{id}/snapshot",
+                 "returns": "{task_id, status}"},
+                {"method": "GET", "path": "/metrics", "returns": "Prometheus text"},
+            ],
+        }
+
+    def _plugin_manifest(self) -> dict[str, Any]:
+        """Plugin-style discovery manifest pointing at the real contract."""
+        return {
+            "schema_version": "v1",
+            "name_for_model": "inference_ring_bus",
+            "name_for_human": "Inference Ring Bus",
+            "description_for_model": (
+                "Inject tasks onto an always-on ring runtime and poll them to "
+                "completion. Read /llms.txt first: an LLM station overwrites the "
+                "task payload with its own output, so instructions belong in a "
+                "system_prompt override."
+            ),
+            "description_for_human": "Circulate tasks through model and validator stations.",
+            "api": {"type": "json", "url": "/api/spec"},
+            "instructions": {"type": "text", "url": "/llms.txt"},
+        }
 
     # ------------------------------------------------------------------
     # Metrics rendering

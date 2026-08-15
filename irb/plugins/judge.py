@@ -33,12 +33,15 @@ class JudgeStation(AbstractStation):
         timeout: int = 45,
         api_key: str | None = None,
         api_key_env: str | None = None,
+        allowed_models: list[str] | None = None,
     ) -> None:
         super().__init__(name)
         self.model = model
         self.criteria = criteria or ["coherence", "correctness"]
         self.threshold = threshold
         self.timeout = timeout
+        # When set, a per-task model override must name one of these.
+        self.allowed_models = list(allowed_models) if allowed_models else None
 
         if api_key_env:
             api_key = os.environ.get(api_key_env)
@@ -50,9 +53,15 @@ class JudgeStation(AbstractStation):
             timeout=timeout,
         )
 
+    # Inference settings a caller may retarget per task.
+    OVERRIDABLE = ("model", "criteria", "threshold")
+
     async def process(self, task: RingTask) -> Checkpoint:
         """Score the task output across criteria."""
-        criteria_str = ", ".join(self.criteria)
+        model = self._setting(task, "model", self.model)
+        criteria = self._setting(task, "criteria", self.criteria)
+        threshold = self._setting(task, "threshold", self.threshold)
+        criteria_str = ", ".join(criteria)
         prompt = (
             f"Evaluate the following output across these criteria: {criteria_str}.\n\n"
             f"Output to evaluate:\n{task.payload.content}\n\n"
@@ -62,7 +71,7 @@ class JudgeStation(AbstractStation):
 
         try:
             response = await self.client.chat.completions.create(
-                model=self.model,
+                model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
                 max_tokens=256,
@@ -76,7 +85,7 @@ class JudgeStation(AbstractStation):
                 raw = raw.split("```")[1].split("```")[0].strip()
 
             scores = json.loads(raw)
-            passed = all(scores.get(c, 0.0) >= self.threshold for c in self.criteria)
+            passed = all(scores.get(c, 0.0) >= threshold for c in criteria)
 
             if passed:
                 return Checkpoint(

@@ -101,6 +101,7 @@ def _build_stations(bus: RingBus, config: RingConfig) -> None:
                         # prompt is the only instruction that survives more
                         # than one pass through the ring.
                         system_prompt=raw.get("system_prompt"),
+                        allowed_models=raw.get("allowed_models"),
                     )
                 )
             elif stype == "judge":
@@ -112,6 +113,7 @@ def _build_stations(bus: RingBus, config: RingConfig) -> None:
                         criteria=raw.get("criteria"),
                         timeout=raw.get("timeout", 45),
                         api_key_env=raw.get("api_key_env"),
+                        allowed_models=raw.get("allowed_models"),
                     )
                 )
             elif stype == "tool":

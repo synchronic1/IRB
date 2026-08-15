@@ -14,8 +14,24 @@ from irb.task import Checkpoint, RingTask, TaskPayload
 
 
 class FakePassStation(AbstractStation):
+    """Stands in for an inference station: always passes, accepts overrides."""
+
+    OVERRIDABLE = ("model", "temperature", "system_prompt")
+
+    def __init__(self, name: str, allowed_models: list[str] | None = None) -> None:
+        super().__init__(name)
+        self.model = "default-model"
+        self.allowed_models = allowed_models
+
     async def process(self, task: RingTask) -> Checkpoint:
         return self._pass(reason="ok")
+
+
+class FakeGuardStation(AbstractStation):
+    """A non-inference station: takes no overrides at all."""
+
+    async def process(self, task: RingTask) -> Checkpoint:
+        return self._pass(reason="guarded")
 
 
 async def _request(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -43,8 +59,9 @@ async def _request(port: int, method: str, path: str, body: dict | None = None) 
 async def running_bus(ring_config):
     """A bus with its control plane bound to an ephemeral port."""
     bus = RingBus(ring_config)
-    for name in ("station_a", "station_b", "station_c"):
-        bus.register_station(FakePassStation(name))
+    bus.register_station(FakePassStation("station_a"))
+    bus.register_station(FakePassStation("station_b", allowed_models=["muse", "muse-glimmer"]))
+    bus.register_station(FakeGuardStation("station_c"))
     server = ControlServer(bus, host="127.0.0.1", port=0)
     await server.start()
     port = server._server.sockets[0].getsockname()[1]
@@ -155,3 +172,92 @@ async def test_dashboard_is_served(running_bus) -> None:
     status, body = await _request(port, "GET", "/")
     assert status == 200
     assert "Inference Ring Bus" in body["_raw"]
+
+
+@pytest.mark.asyncio
+async def test_overrides_are_carried_and_rejected(running_bus) -> None:
+    """A caller can retarget inference per station, and bad requests fail fast."""
+    _bus, port = running_bus
+
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "spec",
+        "overrides": {"station_a": {"model": "muse-glimmer", "system_prompt": "Refine."}},
+    })
+    assert status == 202
+    _s, detail = await _request(port, "GET", f"/api/tasks/{body['task_id']}")
+    assert detail["overrides"]["station_a"]["model"] == "muse-glimmer"
+
+    # Unknown station
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"nope": {"model": "m"}},
+    })
+    assert status == 400
+    assert any("unknown station" in p for p in body["problems"])
+
+    # A setting the station does not expose — endpoint stays server-controlled.
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_a": {"endpoint": "http://evil"}},
+    })
+    assert status == 400
+    assert any("not overridable" in p for p in body["problems"])
+
+    # A model outside the station's allowlist.
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_b": {"model": "some-other-model"}},
+    })
+    assert status == 400
+    assert any("not permitted" in p for p in body["problems"])
+
+    # An allowlisted model is accepted.
+    status, _body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_b": {"model": "muse"}},
+    })
+    assert status == 202
+
+    # A guard station takes no overrides at all.
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_c": {"model": "muse"}},
+    })
+    assert status == 400
+    assert any("no inference overrides" in p for p in body["problems"])
+
+
+@pytest.mark.asyncio
+async def test_unknown_entry_station_is_rejected(running_bus) -> None:
+    _bus, port = running_bus
+    status, body = await _request(port, "POST", "/api/inject",
+                                  {"content": "x", "station": "ghost"})
+    assert status == 400
+    assert "unknown station" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_agent_contract_is_served(running_bus) -> None:
+    _bus, port = running_bus
+
+    status, body = await _request(port, "GET", "/llms.txt")
+    assert status == 200
+    text = body["_raw"]
+    # The contract must warn about the payload being consumed.
+    assert "REPLACES the task payload" in text
+    assert "POST /api/inject" in text
+    assert "station_a" in text
+
+    status, spec = await _request(port, "GET", "/api/spec")
+    assert status == 200
+    assert spec["ring_order"] == ["station_a", "station_b", "station_c"]
+    assert spec["limits"]["max_turns"] == 10
+
+    status, manifest = await _request(port, "GET", "/.well-known/ai-plugin.json")
+    assert status == 200
+    assert manifest["api"]["url"] == "/api/spec"
+
+
+@pytest.mark.asyncio
+async def test_stations_index_describes_the_ring(running_bus) -> None:
+    _bus, port = running_bus
+    status, body = await _request(port, "GET", "/api/stations")
+    assert status == 200
+    names = [s["name"] for s in body["stations"]]
+    assert names == ["station_a", "station_b", "station_c"]
+    assert all(s["role"] for s in body["stations"])
