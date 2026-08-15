@@ -8,13 +8,13 @@ from typing import Any
 import structlog
 from openai import AsyncOpenAI
 
-from ..station import AbstractStation, StationHealth, HealthStatus
+from ..station import HealthStatus, ModelBackedStation, StationHealth
 from ..task import Checkpoint, RingTask
 
 logger = structlog.get_logger("irb.plugins.llm")
 
 
-class LLMStation(AbstractStation):
+class LLMStation(ModelBackedStation):
     """
     A station that sends task content to an LLM and updates
     the task payload with the model's response.
@@ -35,6 +35,7 @@ class LLMStation(AbstractStation):
     ) -> None:
         super().__init__(name)
         self.model = model
+        self.endpoint = endpoint
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.timeout = timeout

@@ -86,3 +86,38 @@ class AbstractStation(ABC):
             verdict="HUMAN_REVIEW",
             reason=reason,
         )
+
+
+class ModelBackedStation(AbstractStation):
+    """A station that runs inference against an OpenAI-compatible endpoint.
+
+    Gives the control plane a uniform way to ask what a station can run and to
+    retarget it, without knowing whether it is an LLM or a judge.
+    """
+
+    client: Any
+    model: str
+    endpoint: str
+    allowed_models: list[str] | None = None
+
+    async def available_models(self) -> list[str]:
+        """Model ids this station's endpoint serves, narrowed by any allowlist."""
+        response = await self.client.models.list()
+        ids = sorted(item.id for item in response.data)
+        if self.allowed_models:
+            allowed = set(self.allowed_models)
+            # Keep the allowlist authoritative even if the endpoint is missing
+            # one, so the picker cannot silently drop a permitted choice.
+            return sorted({i for i in ids if i in allowed} | allowed)
+        return ids
+
+    def set_model(self, model: str) -> None:
+        """Retarget this station. Raises ValueError if the allowlist forbids it."""
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError("model must be a non-empty string")
+        if self.allowed_models and model not in self.allowed_models:
+            raise ValueError(
+                f"model '{model}' is not permitted at '{self.name}'; "
+                f"allowed: {', '.join(self.allowed_models)}"
+            )
+        self.model = model

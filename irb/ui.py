@@ -151,6 +151,16 @@ DASHBOARD_HTML = """<!doctype html>
   .legend .meta { font-size: 11px; color: var(--muted); margin: 4px 0 0 26px;
                   font-family: ui-monospace, Menlo, monospace; }
   .legend .meta b { color: var(--text); font-weight: 600; }
+  .legend li.tunable { cursor: pointer; border-radius: 6px; padding-left: 6px; padding-right: 6px;
+                       margin-left: -6px; margin-right: -6px; }
+  .legend li.tunable:hover, .legend li.tunable:focus-visible {
+    background: color-mix(in srgb, var(--accent) 8%, transparent); outline: none;
+  }
+  .legend li.tunable:hover .model-chip { border-color: var(--accent); color: var(--accent); }
+  .model-chip {
+    margin-left: auto; font-family: ui-monospace, Menlo, monospace; font-size: 11px;
+    padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted);
+  }
   a { color: var(--accent); }
 </style>
 </head>
@@ -214,6 +224,10 @@ DASHBOARD_HTML = """<!doctype html>
   <div class="row" style="margin-top:16px"><button id="close">Close</button></div>
 </dialog>
 
+<dialog id="station-dialog"><div id="station-body"></div>
+  <div class="row" style="margin-top:16px"><button class="ghost" id="station-close">Close</button></div>
+</dialog>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let ringOrder = [];
@@ -272,22 +286,97 @@ function drawRing(order, occupancy) {
 function renderLegend(stations, occupancy) {
   $("legend").innerHTML = stations.map((st, i) => {
     const n = occupancy[st.name] || 0;
+    const tunable = Boolean(st.model);
     const bits = [];
-    if (st.model) bits.push(`model <b>${esc(st.model)}</b>`);
-    if (st.allowed_models) bits.push(`override limited to ${esc(st.allowed_models.join(", "))}`);
-    if (st.overridable) bits.push(`overridable: ${esc(st.overridable.join(", "))}`);
-    return `<li class="${n ? "busy" : ""}">
+    if (st.allowed_models) bits.push(`limited to ${esc(st.allowed_models.join(", "))}`);
+    if (st.overridable) bits.push(`per-task: ${esc(st.overridable.join(", "))}`);
+    return `<li class="${n ? "busy" : ""} ${tunable ? "tunable" : ""}"
+                ${tunable ? `data-station="${esc(st.name)}" tabindex="0" role="button"
+                             title="Click to change this station's model"` : ""}>
       <div class="head">
         <span class="num">${i + 1}</span>
         <span class="name">${esc(st.name)}</span>
         <span class="kind">${esc(st.type)}</span>
         ${n ? `<span class="tag circulating">${n} here</span>` : ""}
+        ${tunable ? `<span class="model-chip">${esc(st.model)}</span>` : ""}
       </div>
       <div class="role">${esc(st.role)}</div>
       ${bits.length ? `<div class="meta">${bits.join(" · ")}</div>` : ""}
     </li>`;
   }).join("");
 }
+
+// --- Station model picker ------------------------------------------------
+// Click a model-backed station to see what its endpoint serves and retarget
+// it. The change is runtime-only; irb.yaml is restored on restart.
+async function openStationPicker(name) {
+  $("station-body").innerHTML = `<h2>${esc(name)}</h2><p class="note">Loading models…</p>`;
+  $("station-dialog").showModal();
+  try {
+    const res = await fetch(`/api/stations/${encodeURIComponent(name)}/models`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || "could not load models");
+
+    const options = (data.models || []).map(m =>
+      `<option value="${esc(m)}"${m === data.current ? " selected" : ""}>${esc(m)}</option>`
+    ).join("");
+
+    $("station-body").innerHTML = `
+      <h2>${esc(name)}</h2>
+      <p class="note" style="margin:0 0 12px">
+        Currently running <b class="mono">${esc(data.current || "—")}</b>.
+        ${data.allowed_models
+          ? `Restricted to ${esc(data.allowed_models.join(", "))}.`
+          : `${(data.models || []).length} models available at this endpoint.`}
+      </p>
+      ${data.error ? `<p class="note" style="color:var(--fail)">${esc(data.error)}</p>` : ""}
+      ${options
+        ? `<select id="model-choice">${options}</select>
+           <div class="row" style="margin-top:12px">
+             <button id="apply-model">Use this model</button>
+             <span class="note" id="apply-note">Applies to every following task until restart.</span>
+           </div>`
+        : `<p class="note">No models to choose from.</p>`}`;
+
+    const apply = $("apply-model");
+    if (apply) {
+      apply.addEventListener("click", async () => {
+        const model = $("model-choice").value;
+        apply.disabled = true;
+        $("apply-note").textContent = "applying…";
+        try {
+          const r = await fetch(`/api/stations/${encodeURIComponent(name)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model }),
+          });
+          const out = await r.json();
+          if (!r.ok) throw new Error(out.error || "could not apply");
+          $("apply-note").textContent = `now running ${out.model}`;
+          refresh();
+        } catch (e) {
+          $("apply-note").textContent = "error: " + e.message;
+        } finally {
+          apply.disabled = false;
+        }
+      });
+    }
+  } catch (e) {
+    $("station-body").innerHTML =
+      `<h2>${esc(name)}</h2><p class="note" style="color:var(--fail)">${esc(e.message)}</p>`;
+  }
+}
+
+$("legend").addEventListener("click", (ev) => {
+  const li = ev.target.closest("li.tunable");
+  if (li) openStationPicker(li.dataset.station);
+});
+$("legend").addEventListener("keydown", (ev) => {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const li = ev.target.closest("li.tunable");
+  if (li) { ev.preventDefault(); openStationPicker(li.dataset.station); }
+});
+$("station-close").addEventListener("click", () => $("station-dialog").close());
 
 function renderStats(s) {
   const cells = [

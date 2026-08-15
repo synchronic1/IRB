@@ -429,6 +429,34 @@ class RingBus:
             described.append(entry)
         return described
 
+    async def station_models(self, name: str) -> list[str]:
+        """Models the named station's endpoint serves. Raises LookupError if absent."""
+        station = self.stations.get(name)
+        if station is None:
+            raise LookupError(f"unknown station '{name}'")
+        lister = getattr(station, "available_models", None)
+        if lister is None:
+            return []
+        return await lister()
+
+    def set_station_model(self, name: str, model: str) -> str:
+        """Retarget a station's default model for every subsequent task.
+
+        In-memory only: the change lasts until the process restarts, so
+        irb.yaml stays the source of truth on boot.
+        """
+        station = self.stations.get(name)
+        if station is None:
+            raise LookupError(f"unknown station '{name}'")
+        setter = getattr(station, "set_model", None)
+        if setter is None:
+            raise ValueError(f"station '{name}' runs no inference")
+        previous = getattr(station, "model", None)
+        setter(model)
+        logger.info("station_model_changed", station=name, previous=previous, model=model)
+        self.metrics.counter("irb_station_model_changed", 1, tags={"station": name})
+        return previous or ""
+
     def validate_overrides(self, overrides: Any) -> list[str]:
         """Return human-readable reasons the overrides are unusable, if any.
 

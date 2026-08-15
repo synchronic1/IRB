@@ -9,13 +9,13 @@ from typing import Any
 import structlog
 from openai import AsyncOpenAI
 
-from ..station import AbstractStation
+from ..station import ModelBackedStation
 from ..task import Checkpoint, RingTask
 
 logger = structlog.get_logger("irb.plugins.judge")
 
 
-class JudgeStation(AbstractStation):
+class JudgeStation(ModelBackedStation):
     """
     A station that evaluates task output quality using an LLM judge.
 
@@ -37,6 +37,7 @@ class JudgeStation(AbstractStation):
     ) -> None:
         super().__init__(name)
         self.model = model
+        self.endpoint = endpoint
         self.criteria = criteria or ["coherence", "correctness"]
         self.threshold = threshold
         self.timeout = timeout

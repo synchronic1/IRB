@@ -9,11 +9,11 @@ import pytest
 
 from irb.core import RingBus
 from irb.server import ControlServer
-from irb.station import AbstractStation
+from irb.station import AbstractStation, ModelBackedStation
 from irb.task import Checkpoint, RingTask, TaskPayload
 
 
-class FakePassStation(AbstractStation):
+class FakePassStation(ModelBackedStation):
     """Stands in for an inference station: always passes, accepts overrides."""
 
     OVERRIDABLE = ("model", "temperature", "system_prompt")
@@ -21,7 +21,11 @@ class FakePassStation(AbstractStation):
     def __init__(self, name: str, allowed_models: list[str] | None = None) -> None:
         super().__init__(name)
         self.model = "default-model"
+        self.endpoint = "http://fake.test/v1"
         self.allowed_models = allowed_models
+
+    async def available_models(self) -> list[str]:
+        return ["muse", "muse-glimmer", "triage"]
 
     async def process(self, task: RingTask) -> Checkpoint:
         return self._pass(reason="ok")
@@ -261,3 +265,36 @@ async def test_stations_index_describes_the_ring(running_bus) -> None:
     names = [s["name"] for s in body["stations"]]
     assert names == ["station_a", "station_b", "station_c"]
     assert all(s["role"] for s in body["stations"])
+
+
+@pytest.mark.asyncio
+async def test_station_model_listing_and_retarget(running_bus) -> None:
+    """Clicking a station in the UI hits these: list what it can run, then set it."""
+    bus, port = running_bus
+
+    status, body = await _request(port, "GET", "/api/stations/station_a/models")
+    assert status == 200
+    assert body["current"] == "default-model"
+    assert "muse" in body["models"]
+
+    status, body = await _request(port, "POST", "/api/stations/station_a", {"model": "muse"})
+    assert status == 200
+    assert body["model"] == "muse"
+    assert body["previous"] == "default-model"
+    assert bus.stations["station_a"].model == "muse"
+
+    # The allowlist is enforced on retarget, not just on per-task overrides.
+    status, body = await _request(port, "POST", "/api/stations/station_b", {"model": "forbidden"})
+    assert status == 400
+    assert "not permitted" in body["error"]
+
+    # A guard station runs no inference.
+    status, body = await _request(port, "POST", "/api/stations/station_c", {"model": "muse"})
+    assert status == 400
+    assert "no inference" in body["error"]
+
+    status, body = await _request(port, "POST", "/api/stations/ghost", {"model": "muse"})
+    assert status == 404
+
+    status, body = await _request(port, "POST", "/api/stations/station_a", {"nope": 1})
+    assert status == 400

@@ -190,6 +190,13 @@ class ControlServer:
         if path == "/api/inject" and method == "POST":
             return await self._inject(body)
 
+        if path.startswith("/api/stations/"):
+            rest = path[len("/api/stations/"):]
+            if rest.endswith("/models") and method == "GET":
+                return await self._station_models(rest[: -len("/models")])
+            if rest and method == "POST":
+                return await self._set_station_model(rest, body)
+
         if path.startswith("/api/tasks/"):
             rest = path[len("/api/tasks/"):]
             if rest.endswith("/snapshot") and method == "POST":
@@ -246,6 +253,46 @@ class ControlServer:
         )
         await self.bus.inject_task(task)
         return Response.json({"task_id": str(task.task_id), "next_station": task.next_station}, 202)
+
+    async def _station_models(self, name: str) -> Response:
+        """What this station's endpoint can run, for the dashboard's picker."""
+        try:
+            models = await self.bus.station_models(name)
+        except LookupError as exc:
+            return Response.error(str(exc), 404)
+        except Exception as exc:
+            # The endpoint being down should not read as "no models exist".
+            return Response.json(
+                {"station": name, "models": [], "error": f"endpoint unreachable: {exc}"}, 200
+            )
+        station = self.bus.stations.get(name)
+        return Response.json({
+            "station": name,
+            "models": models,
+            "current": getattr(station, "model", None),
+            "allowed_models": getattr(station, "allowed_models", None),
+        })
+
+    async def _set_station_model(self, name: str, body: bytes) -> Response:
+        try:
+            payload = json.loads(body or b"{}")
+        except json.JSONDecodeError:
+            return Response.error("invalid JSON body", 400)
+        if not isinstance(payload, dict) or "model" not in payload:
+            return Response.error("body must be {\"model\": \"<model-id>\"}", 400)
+
+        try:
+            previous = self.bus.set_station_model(name, payload["model"])
+        except LookupError as exc:
+            return Response.error(str(exc), 404)
+        except ValueError as exc:
+            return Response.error(str(exc), 400)
+        return Response.json({
+            "station": name,
+            "model": payload["model"],
+            "previous": previous,
+            "scope": "runtime only; irb.yaml is restored on restart",
+        })
 
     async def _snapshot(self, task_id: str) -> Response:
         task = await self.bus.snapshot_task(task_id)
@@ -346,6 +393,9 @@ class ControlServer:
             "",
             "  GET /api/spec            this contract, as JSON",
             "  GET /api/stations        the ring, with per-station override rules",
+            "  GET /api/stations/{name}/models   what that station's endpoint serves",
+            "  POST /api/stations/{name}         {\"model\": \"...\"} retargets it for",
+            "                                    every following task (until restart)",
             "  GET /api/status          queue depth, in-flight, uptime, task counts",
             "  GET /api/tasks           recent tasks, newest first",
             "  GET /api/tasks/{id}      one task with full checkpoint history",
@@ -399,6 +449,13 @@ class ControlServer:
                  },
                  "returns": "202 {task_id, next_station}"},
                 {"method": "GET", "path": "/api/stations", "returns": "{stations: [...]}"},
+                {"method": "GET", "path": "/api/stations/{name}/models",
+                 "returns": "{station, models, current, allowed_models}"},
+                {"method": "POST", "path": "/api/stations/{name}",
+                 "body": {"model": "string, required"},
+                 "returns": "{station, model, previous, scope}",
+                 "note": "Changes the station default for every following task, "
+                         "runtime only. For one task, use overrides on /api/inject."},
                 {"method": "GET", "path": "/api/status", "returns": "bus status"},
                 {"method": "GET", "path": "/api/tasks", "returns": "{tasks: [...]}"},
                 {"method": "GET", "path": "/api/tasks/{id}", "returns": "task with history"},

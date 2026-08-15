@@ -93,6 +93,8 @@ clients over it — point them elsewhere with `--url`.
 | POST | `/api/inject` | `{"content": "...", "station": null}` → task id |
 | POST | `/api/tasks/{id}/snapshot` | Pull a task out for human review |
 | GET | `/api/stations` | The ring, with each station's role and override rules |
+| GET | `/api/stations/{name}/models` | What that station's endpoint serves |
+| POST | `/api/stations/{name}` | `{"model": "..."}` — retarget the station live |
 | GET | `/llms.txt` | Agent operating instructions, generated from the live ring |
 | GET | `/api/spec` | The same contract as JSON |
 | GET | `/.well-known/ai-plugin.json` | Discovery manifest |
@@ -103,6 +105,27 @@ clients over it — point them elsewhere with `--url`.
 Point an agent at `/llms.txt`. It is generated from the running bus, not
 written by hand, so the station names, models, and override rules it reads are
 the ones actually in effect. `/api/spec` is the same contract as JSON.
+
+### Choosing a station's model from the dashboard
+
+Click any station in the ring index. The dashboard asks that station's endpoint
+what it serves, shows the current model selected, and applies your choice
+immediately:
+
+```
+GET  /api/stations/model_a/models
+  → {"station": "model_a", "current": "openai/muse-glimmer",
+     "models": ["claw", "local", "muse", "muse-glimmer", "triage", ...],
+     "allowed_models": null}
+
+POST /api/stations/model_a  {"model": "muse"}
+  → {"station": "model_a", "model": "muse", "previous": "openai/muse-glimmer",
+     "scope": "runtime only; irb.yaml is restored on restart"}
+```
+
+This changes the station's default for every following task. It is held in
+memory only, so `irb.yaml` remains the source of truth on boot. To change the
+model for a single task instead, use `overrides` below.
 
 ### Choosing the model per injection
 
