@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
 import sys
 import urllib.error
 import urllib.request
@@ -109,24 +110,42 @@ def run(
         # One runtime hosts many rings. The one from irb.yaml is `default`;
         # rings created at runtime are restored from the state file beside it.
         manager = RingManager(state_path=Path(cfg.store.path).parent / "rings.json")
-        await manager.register(bus, start=True)
-        await manager.restore()
+        loop = asyncio.get_running_loop()
+        installed_signals: list[signal.Signals] = []
+
+        def request_shutdown() -> None:
+            logger.info("shutdown_signal_received")
+            manager.request_shutdown()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, request_shutdown)
+                installed_signals.append(sig)
+            except (NotImplementedError, ValueError):
+                # Windows or a loop that is not allowed to own process signals.
+                pass
 
         server: ControlServer | None = None
-        if cfg.server.enabled:
-            server = ControlServer(
-                bus,
-                host=cfg.server.host,
-                port=cfg.server.port,
-                metrics_path=cfg.metrics.path,
-                manager=manager,
-            )
-            await server.start()
         try:
+            await manager.register(bus, start=True)
+            await manager.restore()
+
+            if cfg.server.enabled:
+                server = ControlServer(
+                    bus,
+                    host=cfg.server.host,
+                    port=cfg.server.port,
+                    metrics_path=cfg.metrics.path,
+                    manager=manager,
+                )
+                await server.start()
+
             # The default ring's loop keeps the process alive; the others run
             # alongside it under the manager.
             await manager._tasks[bus.ring_id]
         finally:
+            for sig in installed_signals:
+                loop.remove_signal_handler(sig)
             if server is not None:
                 await server.stop()
             await manager.shutdown()

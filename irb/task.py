@@ -84,6 +84,9 @@ class RingTask(BaseModel):
     deadline: datetime | None = None
     status: TaskStatus = TaskStatus.CIRCULATING
 
+    # Where this task's document was written when it left the ring.
+    output_path: str | None = None
+
     # Per-task inference control: station name → {model, temperature, ...}.
     # Stations fall back to their configured values for anything absent, so a
     # caller can retarget one checkpoint's model without touching irb.yaml.

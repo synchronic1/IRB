@@ -2,9 +2,34 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
+import pytest
+
 from irb.cli import _build_stations
 from irb.config import BusConfig, RingConfig
 from irb.core import RingBus
+from irb.station import ModelBackedStation
+from irb.task import Checkpoint, RingTask
+
+
+class _ListedModels:
+    async def list(self):
+        return SimpleNamespace(data=[SimpleNamespace(id="muse"), SimpleNamespace(id="triage")])
+
+
+class _ModelClient:
+    models = _ListedModels()
+
+
+class _ListingStation(ModelBackedStation):
+    def __init__(self) -> None:
+        super().__init__("model")
+        self.client = _ModelClient()
+        self.allowed_models = ["muse", "stale-model"]
+
+    async def process(self, task: RingTask) -> Checkpoint:
+        return self._pass()
 
 
 def _config(stations: dict) -> RingConfig:
@@ -16,6 +41,12 @@ def _config(stations: dict) -> RingConfig:
         ring_topology=list(padded),
         stations=padded,
     )
+
+
+@pytest.mark.asyncio
+async def test_available_models_intersects_allowlist_with_live_inventory() -> None:
+    station = _ListingStation()
+    assert await station.available_models() == ["muse"]
 
 
 def test_llm_station_receives_system_prompt() -> None:

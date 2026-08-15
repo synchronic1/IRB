@@ -3,16 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 
 from irb.core import RingBus
-from irb.manager import RingManager
+from irb.manager import RingManager, RingPersistenceError
 from irb.server import ControlServer
-from irb.station import AbstractStation
-from irb.task import Checkpoint, RingTask
-
 from tests.test_server import FakePassStation, _request
 
 
@@ -77,6 +73,73 @@ async def test_create_list_and_decommission_ring(hosted) -> None:
     status, body = await _request(port, "DELETE", "/api/rings/second")
     assert status == 200
     assert not manager.exists("second")
+
+
+@pytest.mark.asyncio
+async def test_ring_order_rejects_duplicate_stations(hosted) -> None:
+    _manager, port, _tmp = hosted
+    payload = _guard_ring("duplicate")
+    payload["ring_order"] = ["in", "conv", "in"]
+
+    status, body = await _request(port, "POST", "/api/rings", payload)
+    assert status == 400
+    assert "unique" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_ring_create_rolls_back_when_state_cannot_be_written(tmp_path) -> None:
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("blocked")
+    manager = RingManager(state_path=blocker / "rings.json")
+
+    with pytest.raises(RingPersistenceError):
+        await manager.create(**_guard_ring("not-durable"))
+
+    assert not manager.exists("not-durable")
+    await manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_station_change_rolls_back_when_state_cannot_be_written(hosted) -> None:
+    manager, port, tmp_path = hosted
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("blocked")
+    manager._state_path = blocker / "rings.json"
+
+    status, body = await _request(port, "POST", "/api/rings/default/api/stations", {
+        "name": "not-durable",
+        "spec": {"type": "output_validation"},
+    })
+    assert status == 500
+    assert "not-durable" not in manager.get("default").stations
+
+
+@pytest.mark.asyncio
+async def test_decommission_stays_live_when_state_cannot_be_written(hosted) -> None:
+    manager, port, tmp_path = hosted
+    status, _body = await _request(port, "POST", "/api/rings", _guard_ring("second"))
+    assert status == 201
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("blocked")
+    manager._state_path = blocker / "rings.json"
+
+    status, body = await _request(port, "DELETE", "/api/rings/second")
+    assert status == 500
+    assert "could not write ring state" in body["error"]
+    assert manager.exists("second")
+    assert manager.get("second").running is True
+
+
+@pytest.mark.asyncio
+async def test_manager_shutdown_request_stops_every_ring(hosted) -> None:
+    manager, _port, _tmp = hosted
+    await manager.create(**_guard_ring("second"))
+
+    manager.request_shutdown()
+    await asyncio.sleep(0.03)
+
+    assert all(not ring.running for ring in manager._rings.values())
 
 
 @pytest.mark.asyncio

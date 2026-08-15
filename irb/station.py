@@ -106,9 +106,9 @@ class ModelBackedStation(AbstractStation):
         ids = sorted(item.id for item in response.data)
         if self.allowed_models:
             allowed = set(self.allowed_models)
-            # Keep the allowlist authoritative even if the endpoint is missing
-            # one, so the picker cannot silently drop a permitted choice.
-            return sorted({i for i in ids if i in allowed} | allowed)
+            # The endpoint is authoritative at selection time. An allowlist
+            # can narrow the live inventory, but must not resurrect stale IDs.
+            return sorted(i for i in ids if i in allowed)
         return ids
 
     def set_model(self, model: str) -> None:

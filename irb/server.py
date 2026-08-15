@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
 import structlog
 
 from .factory import STATION_TYPES, StationBuildError, validate_spec
+from .manager import RingPersistenceError
 from .task import RingTask, TaskPayload
 from .ui import DASHBOARD_HTML
 
@@ -39,6 +41,7 @@ _STATUS_TEXT = {
     405: "Method Not Allowed",
     413: "Payload Too Large",
     500: "Internal Server Error",
+    503: "Service Unavailable",
 }
 
 
@@ -248,6 +251,8 @@ class ControlServer:
             rest = path[len("/api/tasks/"):]
             if rest.endswith("/snapshot") and method == "POST":
                 return await self._snapshot(ring, rest[: -len("/snapshot")])
+            if rest.endswith("/output") and method == "GET":
+                return await self._task_output(ring, rest[: -len("/output")])
             if method == "GET":
                 detail = ring.get_task(rest)
                 if detail is None:
@@ -275,13 +280,14 @@ class ControlServer:
         if not isinstance(metadata, dict):
             return Response.error("'metadata' must be a JSON object", 400)
 
-        overrides = payload.get("overrides") or {}
-        if overrides:
-            problems = bus.validate_overrides(overrides)
-            if problems:
-                return Response.json(
-                    {"error": "invalid overrides", "problems": problems}, 400
-                )
+        overrides = payload.get("overrides", {})
+        if overrides is None:
+            overrides = {}
+        problems = bus.validate_overrides(overrides)
+        if problems:
+            return Response.json(
+                {"error": "invalid overrides", "problems": problems}, 400
+            )
 
         station = payload.get("station") or (
             bus.ring_order[0] if bus.ring_order else None
@@ -328,15 +334,42 @@ class ControlServer:
         if not isinstance(payload, dict) or "model" not in payload:
             return Response.error("body must be {\"model\": \"<model-id>\"}", 400)
 
+        model = payload["model"]
+        if not isinstance(model, str) or not model.strip():
+            return Response.error("model must be a non-empty string", 400)
+
+        station = bus.stations.get(name)
+        if station is None:
+            return Response.error(f"unknown station '{name}'", 404)
+        if getattr(station, "set_model", None) is None:
+            return Response.error(f"station '{name}' runs no inference", 400)
+
+        allowed = getattr(station, "allowed_models", None)
+        if allowed and model not in allowed:
+            return Response.error(
+                f"model '{model}' is not permitted at '{name}'; "
+                f"allowed: {', '.join(allowed)}",
+                400,
+            )
         try:
-            previous = bus.set_station_model(name, payload["model"])
+            available = await bus.station_models(name)
+        except Exception as exc:
+            return Response.error(f"could not query models for '{name}': {exc}", 503)
+        if model not in available:
+            return Response.error(
+                f"model '{model}' is not currently served by station '{name}'",
+                400,
+            )
+
+        try:
+            previous = bus.set_station_model(name, model)
         except LookupError as exc:
             return Response.error(str(exc), 404)
         except ValueError as exc:
             return Response.error(str(exc), 400)
         return Response.json({
             "station": name,
-            "model": payload["model"],
+            "model": model,
             "previous": previous,
             "scope": "runtime only; irb.yaml is restored on restart",
         })
@@ -406,9 +439,12 @@ class ControlServer:
             )
         except StationBuildError as exc:
             return Response.error(str(exc), 400)
+        except RingPersistenceError as exc:
+            # The ring was rolled back; the state file is the source of truth.
+            return Response.error(str(exc), 500)
         except Exception as exc:
             logger.exception("ring_create_failed", error=str(exc))
-            return Response.error(f"could not create ring: {exc}", 400)
+            return Response.error(f"could not create ring: {exc}", 500)
         return Response.json(self._ring_detail(ring), 201)
 
     async def _decommission_ring(self, ring_id: str) -> Response:
@@ -420,6 +456,9 @@ class ControlServer:
             return Response.error(str(exc), 404)
         except ValueError as exc:
             return Response.error(str(exc), 400)
+        except RingPersistenceError as exc:
+            # Nothing was stopped: the ring stays running and visible.
+            return Response.error(str(exc), 500)
         return Response.json({"ring_id": ring_id, "decommissioned": True})
 
     async def _add_station(self, ring: Any, body: bytes) -> Response:
@@ -446,30 +485,84 @@ class ControlServer:
         if position is not None and not isinstance(position, int):
             return Response.error("'position' must be an integer index", 400)
 
+        station_name = name.strip()
+        old_order = list(ring.ring_order)
+        old_specs = {key: dict(value) for key, value in ring.config.stations.items()}
+        added = False
         try:
-            index = ring.add_station(name.strip(), spec, position)
+            index = ring.add_station(station_name, spec, position)
+            added = True
+            if self.manager is not None:
+                self.manager.save()
         except StationBuildError as exc:
             return Response.error(str(exc), 400)
+        except RingPersistenceError as exc:
+            if added:
+                ring.ring_order[:] = old_order
+                ring.config.stations.clear()
+                ring.config.stations.update(old_specs)
+                ring.unregister_station(station_name)
+            return Response.error(str(exc), 500)
         except Exception as exc:
             logger.exception("station_add_failed", error=str(exc))
             return Response.error(f"could not add station: {exc}", 400)
 
-        if self.manager is not None:
-            self.manager.save()
         return Response.json(
-            {"station": name.strip(), "position": index, "ring_order": ring.ring_order}, 201
+            {"station": station_name, "position": index, "ring_order": ring.ring_order}, 201
         )
 
     async def _remove_station(self, ring: Any, name: str) -> Response:
+        old_order = list(ring.ring_order)
+        old_specs = {key: dict(value) for key, value in ring.config.stations.items()}
+        old_station = ring.stations.get(name)
+        old_task_routes = {
+            str(task.task_id): task.next_station for task in ring._task_registry.values()
+        }
         try:
             ring.remove_station(name)
+            if self.manager is not None:
+                self.manager.save()
         except LookupError as exc:
             return Response.error(str(exc), 404)
         except StationBuildError as exc:
             return Response.error(str(exc), 400)
-        if self.manager is not None:
-            self.manager.save()
+        except RingPersistenceError as exc:
+            ring.ring_order[:] = old_order
+            ring.config.stations.clear()
+            ring.config.stations.update(old_specs)
+            if old_station is not None:
+                ring.register_station(old_station)
+            for task in ring._task_registry.values():
+                original = old_task_routes.get(str(task.task_id))
+                if original is not None:
+                    task.next_station = original
+            return Response.error(str(exc), 500)
         return Response.json({"station": name, "removed": True, "ring_order": ring.ring_order})
+
+    async def _task_output(self, bus: Any, task_id: str) -> Response:
+        """Serve the document a task produced when it left the ring."""
+        detail = bus.get_task(task_id)
+        if detail is None:
+            return Response.error("task not found", 404)
+        path_str = detail.get("output_path")
+        if not path_str:
+            return Response.error(
+                "this task has no output yet; it is written when the task off-ramps", 404
+            )
+
+        path = Path(path_str)
+        try:
+            body = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return Response.error(f"output file is missing: {path}", 404)
+        except OSError as exc:
+            return Response.error(f"could not read output: {exc}", 500)
+
+        content_type = {
+            ".md": "text/markdown; charset=utf-8",
+            ".json": "application/json",
+        }.get(path.suffix, "text/plain; charset=utf-8")
+        return Response(200, body, content_type)
 
     async def _snapshot(self, bus: Any, task_id: str) -> Response:
         task = await bus.snapshot_task(task_id)

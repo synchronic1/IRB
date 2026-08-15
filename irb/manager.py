@@ -29,6 +29,14 @@ DEFAULT_RING_ID = "default"
 _ID_SAFE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+class RingPersistenceError(RuntimeError):
+    """Ring definitions could not be written to the state file.
+
+    Raised rather than swallowed so a create or decommission fails loudly
+    instead of leaving disk and memory disagreeing about which rings exist.
+    """
+
+
 class RingManager:
     """Creates, tracks, and decommissions rings."""
 
@@ -36,6 +44,7 @@ class RingManager:
         self._rings: dict[str, RingBus] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._state_path = Path(state_path)
+        self._shutdown_requested = False
 
     # ------------------------------------------------------------------
     # Access
@@ -80,6 +89,9 @@ class RingManager:
     async def register(self, ring: RingBus, start: bool = True) -> RingBus:
         """Adopt an already-built ring (used for the one from irb.yaml)."""
         self._rings[ring.ring_id] = ring
+        if self._shutdown_requested:
+            ring.running = False
+            ring._shutdown_event.set()
         if start:
             self._tasks[ring.ring_id] = asyncio.create_task(
                 ring.run(), name=f"ring:{ring.ring_id}"
@@ -98,14 +110,23 @@ class RingManager:
     ) -> RingBus:
         """Build and start a new ring. Raises StationBuildError on a bad spec."""
         ring_id = ring_id or self._slug(name)
-        if not _ID_SAFE.match(ring_id):
+        if not isinstance(ring_id, str) or not _ID_SAFE.match(ring_id):
             raise StationBuildError(
                 "ring id must be lowercase alphanumeric, with underscores or hyphens"
             )
+        if ring_id == DEFAULT_RING_ID:
+            raise StationBuildError("ring id 'default' is reserved for irb.yaml")
         if ring_id in self._rings:
             raise StationBuildError(f"ring '{ring_id}' already exists")
+        if not isinstance(ring_order, list) or any(
+            not isinstance(station_name, str) or not station_name
+            for station_name in ring_order
+        ):
+            raise StationBuildError("ring_order must contain station names")
         if len(ring_order) < 2:
             raise StationBuildError("a ring needs at least two stations")
+        if len(set(ring_order)) != len(ring_order):
+            raise StationBuildError("ring_order must contain unique station names")
         missing = [s for s in ring_order if s not in stations]
         if missing:
             raise StationBuildError(f"ring_order names unknown stations: {', '.join(missing)}")
@@ -125,7 +146,11 @@ class RingManager:
 
         await self.register(ring, start=True)
         if persist:
-            self._save()
+            try:
+                self._save()
+            except RingPersistenceError:
+                await self._discard(ring_id)
+                raise
         logger.info("ring_created", ring=ring_id, name=name, stations=len(ring_order))
         return ring
 
@@ -133,8 +158,40 @@ class RingManager:
         """Stop a ring and forget it. The default ring cannot be removed."""
         if ring_id == DEFAULT_RING_ID:
             raise ValueError("the default ring is defined by irb.yaml and cannot be decommissioned")
-        ring = self.get(ring_id)
+        self.get(ring_id)
 
+        # Persist the desired state before stopping the live ring. If the
+        # state path is unavailable, the API reports failure and the ring
+        # remains running and visible.
+        remaining = {rid: value for rid, value in self._rings.items() if rid != ring_id}
+        self._save(remaining)
+        await self._discard(ring_id)
+        logger.info("ring_decommissioned", ring=ring_id)
+
+    async def shutdown(self) -> None:
+        """Stop every ring — used when the process is going down."""
+        for ring_id in list(self._rings):
+            await self._discard(ring_id)
+
+    def request_shutdown(self) -> None:
+        """Request all live rings to stop without per-ring signal handlers."""
+        self._shutdown_requested = True
+        for ring in self._rings.values():
+            ring.running = False
+            ring._shutdown_event.set()
+
+    # ------------------------------------------------------------------
+    # Persistence
+    # ------------------------------------------------------------------
+    async def _discard(self, ring_id: str) -> None:
+        """Stop and forget a ring that could not be made durable.
+
+        Used to roll back a create whose state write failed, so the caller
+        never ends up with a ring that is running but would vanish on restart.
+        """
+        ring = self._rings.pop(ring_id, None)
+        if ring is None:
+            return
         ring.running = False
         ring._shutdown_event.set()
         task = self._tasks.pop(ring_id, None)
@@ -142,27 +199,8 @@ class RingManager:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await ring.checkpoint_manager.close()
+        logger.warning("ring_discarded", ring=ring_id)
 
-        del self._rings[ring_id]
-        self._save()
-        logger.info("ring_decommissioned", ring=ring_id)
-
-    async def shutdown(self) -> None:
-        """Stop every ring — used when the process is going down."""
-        for ring_id in list(self._rings):
-            ring = self._rings[ring_id]
-            ring.running = False
-            ring._shutdown_event.set()
-            task = self._tasks.pop(ring_id, None)
-            if task is not None:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-            await ring.checkpoint_manager.close()
-        self._rings.clear()
-
-    # ------------------------------------------------------------------
-    # Persistence
-    # ------------------------------------------------------------------
     def _definition(self, ring: RingBus) -> dict[str, Any]:
         return {
             "ring_id": ring.ring_id,
@@ -172,18 +210,27 @@ class RingManager:
             "bus": ring.config.bus.model_dump(),
         }
 
-    def _save(self) -> None:
-        """Write runtime-created rings so they come back after a restart."""
+    def _save(self, rings: dict[str, RingBus] | None = None) -> None:
+        """Write ring definitions so they come back after a restart.
+
+        Takes the set to persist so a caller can write the state it intends
+        to end up in — decommission saves the remainder before stopping the
+        live ring, and reports failure rather than losing it silently.
+        """
+        source = self._rings if rings is None else rings
         payload = [
-            self._definition(r) for rid, r in self._rings.items() if rid != DEFAULT_RING_ID
+            self._definition(r) for rid, r in source.items() if rid != DEFAULT_RING_ID
         ]
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             tmp.replace(self._state_path)
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
             logger.error("ring_state_save_failed", error=str(exc))
+            raise RingPersistenceError(
+                f"could not write ring state to {self._state_path}: {exc}"
+            ) from exc
 
     async def restore(self) -> int:
         """Recreate persisted rings. Returns how many came back."""

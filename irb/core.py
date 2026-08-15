@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import signal
+import math
 import time
 from collections import deque
 from typing import Any
@@ -14,7 +14,7 @@ from .checkpoint import CheckpointManager
 from .config import BusConfig, RingConfig
 from .metrics import MetricsCollector
 from .off_ramp import OffRampManager
-from .station import AbstractStation, Station, StationHealth, HealthStatus
+from .station import Station
 from .task import Checkpoint, OffRampedTask, RingTask, TaskStatus, Verdict
 
 logger = structlog.get_logger("irb.core")
@@ -82,6 +82,10 @@ class RingBus:
         self.off_ramp = OffRampManager(
             file_sink=config.off_ramp.file_sink,
             human_review_queue=config.off_ramp.human_review_queue,
+            output_dir=config.off_ramp.output_dir,
+            output_format=config.off_ramp.output_format,
+            output_per_ring=config.off_ramp.output_per_ring,
+            ring_id=ring_id,
         )
         self.metrics = MetricsCollector(enabled=config.metrics.enabled)
         self.started_at: float | None = None
@@ -97,6 +101,10 @@ class RingBus:
         # Stagnation tracking: task_id → (best score seen, scored checkpoints
         # since it last improved).
         self._score_progress: dict[str, tuple[float, int]] = {}
+
+        # Human-review delivery is terminal and must happen at most once per
+        # task, even when a snapshot races with the station loop.
+        self._human_review_queued: set[str] = set()
 
         logger.info(
             "ring_bus_initialized",
@@ -181,13 +189,18 @@ class RingBus:
         logger.info("task_injected", task_id=str(task.task_id), next_station=task.next_station)
 
     async def snapshot_task(self, task_id: str) -> RingTask | None:
-        """Snapshot a task for human review and remove it from circulation."""
+        """Mark a circulating task for human review.
+
+        The queue may already contain the task, or a station may currently be
+        processing it. The loop checks the status at both boundaries and
+        queues the review record exactly once when it reaches a safe point.
+        """
         async with self._registry_lock:
             task = self._task_registry.get(task_id)
             if task is None:
                 return None
-            task.status = TaskStatus.HUMAN_REVIEW
-            # Note: task may still be in the queue; we mark it so the step loop will route it
+            if task.status is TaskStatus.CIRCULATING:
+                task.status = TaskStatus.HUMAN_REVIEW
             return task
 
     # ------------------------------------------------------------------
@@ -199,14 +212,6 @@ class RingBus:
         self.started_at = time.time()
         logger.info("ring_bus_started")
 
-        # Set up signal handlers for graceful shutdown
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            try:
-                asyncio.get_running_loop().add_signal_handler(sig, self._request_shutdown)
-            except (NotImplementedError, ValueError):
-                # Windows or no event loop
-                pass
-
         try:
             while self.running and not self._shutdown_event.is_set():
                 await self._tick()
@@ -215,11 +220,6 @@ class RingBus:
         finally:
             self.running = False
             logger.info("ring_bus_stopped")
-
-    def _request_shutdown(self) -> None:
-        """Signal handler: request graceful shutdown."""
-        logger.info("shutdown_signal_received")
-        self._shutdown_event.set()
 
     async def _tick(self) -> None:
         """Single iteration of the bus loop."""
@@ -232,6 +232,20 @@ class RingBus:
         except asyncio.TimeoutError:
             return
 
+        if task.status is TaskStatus.HUMAN_REVIEW:
+            try:
+                await self._queue_human_review(task)
+            except Exception as exc:
+                task.status = TaskStatus.FAILED
+                logger.exception(
+                    "human_review_delivery_error",
+                    task_id=str(task.task_id),
+                    error=str(exc),
+                )
+            return
+        if task.status is not TaskStatus.CIRCULATING:
+            return
+
         task_id = str(task.task_id)
         self._in_flight.add(task_id)
         task.current_station_start = asyncio.get_event_loop().time()
@@ -239,6 +253,18 @@ class RingBus:
         try:
             await self._process_task(task)
         except Exception as exc:
+            if task.status is not TaskStatus.CIRCULATING:
+                # Terminal delivery must never put a task back into the ring.
+                # A failed sink is not a successful human-review/off-ramp
+                # delivery, so expose the failure without re-queueing it.
+                task.status = TaskStatus.FAILED
+                logger.exception(
+                    "terminal_task_processing_error",
+                    task_id=task_id,
+                    status=task.status.value,
+                    error=str(exc),
+                )
+                return
             logger.exception(
                 "task_processing_error",
                 task_id=task_id,
@@ -286,6 +312,15 @@ class RingBus:
 
         checkpoint = await station.process(task)
         task.add_checkpoint(checkpoint)
+
+        # A snapshot may have arrived while the station awaited an external
+        # model or tool. Finish this checkpoint, queue review, and do not route
+        # the task onward.
+        if task.status is TaskStatus.HUMAN_REVIEW:
+            await self._queue_human_review(task)
+            return
+        if task.status is not TaskStatus.CIRCULATING:
+            return
 
         # A stagnating task must leave the ring regardless of verdict: on the
         # FAIL path it would otherwise never advance turn_count and so never
@@ -425,16 +460,34 @@ class RingBus:
             station=checkpoint.station,
             reason=checkpoint.reason,
         )
+        await self._queue_human_review(task)
+
+    async def _queue_human_review(self, task: RingTask) -> None:
+        """Write a human-review record once for a terminal task."""
+        key = str(task.task_id)
+        async with self._registry_lock:
+            if key in self._human_review_queued:
+                return
+            self._human_review_queued.add(key)
         self.metrics.counter("irb_tasks_human_review", 1)
-        await self.off_ramp.handle_human_review(task)
+        try:
+            await self.off_ramp.handle_human_review(task)
+        except Exception:
+            async with self._registry_lock:
+                self._human_review_queued.discard(key)
+            raise
 
     async def _requeue(self, task: RingTask) -> None:
         """Put a task back onto the queue for continued circulation."""
+        if task.status is not TaskStatus.CIRCULATING:
+            return
         await self.task_queue.put(task)
         self.metrics.gauge("irb_queue_depth", self.task_queue.qsize())
 
     async def _off_ramp(self, task: RingTask, reason: str) -> None:
         """Remove a task from the ring and send it to the off-ramp."""
+        if task.status is not TaskStatus.CIRCULATING:
+            return
         task.status = TaskStatus.OFF_RAMPED
         logger.info(
             "task_off_ramped",
@@ -453,6 +506,9 @@ class RingBus:
             total_turns=task.turn_count,
             rsi_mutations=task.rsi_mutations,
         )
+        destination = self.off_ramp.output_path(off_ramped)
+        if destination is not None:
+            task.output_path = str(destination)
         await self.off_ramp.deliver(off_ramped)
 
         # Persist checkpoint history
@@ -608,11 +664,49 @@ class RingBus:
                     )
                     continue
                 if key == "model":
+                    if not isinstance(value, str) or not value.strip():
+                        errors.append(f"'{station_name}.model' must be a non-empty string")
+                        continue
                     allowed = getattr(station, "allowed_models", None)
                     if allowed and value not in allowed:
                         errors.append(
                             f"model '{value}' is not permitted at '{station_name}'; "
                             f"allowed: {', '.join(allowed)}"
+                        )
+                elif key == "temperature":
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                        or not 0.0 <= value <= 2.0
+                    ):
+                        errors.append(
+                            f"'{station_name}.temperature' must be a finite number between 0 and 2"
+                        )
+                elif key == "max_tokens":
+                    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                        errors.append(f"'{station_name}.max_tokens' must be a positive integer")
+                elif key == "system_prompt":
+                    if not isinstance(value, str):
+                        errors.append(f"'{station_name}.system_prompt' must be a string")
+                elif key == "criteria":
+                    if (
+                        not isinstance(value, list)
+                        or not value
+                        or any(not isinstance(item, str) or not item.strip() for item in value)
+                    ):
+                        errors.append(
+                            f"'{station_name}.criteria' must be a non-empty list of strings"
+                        )
+                elif key == "threshold":
+                    if (
+                        isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or not math.isfinite(value)
+                        or not 0.0 <= value <= 1.0
+                    ):
+                        errors.append(
+                            f"'{station_name}.threshold' must be a finite number between 0 and 1"
                         )
         return errors
 
@@ -628,6 +722,7 @@ class RingBus:
             "created_at": task.created_at.isoformat(),
             "metadata": task.payload.metadata,
             "overrides": task.overrides,
+            "output_path": task.output_path,
             "checkpoints": len(task.history),
             "last_verdict": last.verdict.value if last else None,
             "last_station": last.station if last else None,
@@ -655,6 +750,8 @@ class RingBus:
                 "verdict": cp.verdict.value,
                 "reason": cp.reason,
                 "retry_station": cp.retry_station,
+                "score": cp.score,
+                "payload_hash": cp.payload_hash,
             }
             for cp in task.history
         ]

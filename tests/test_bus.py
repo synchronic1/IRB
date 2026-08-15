@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import asyncio
+from pathlib import Path
 
 import pytest
 
@@ -100,6 +100,54 @@ async def test_task_retry_on_fail(ring_config) -> None:
 
     await bus._tick()  # retry — station_a passes
     assert task.history[-1].verdict.value == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_is_terminal_and_is_not_requeued(ring_config) -> None:
+    """A snapshot removes a queued task from circulation exactly once."""
+    bus = RingBus(ring_config)
+    for name in ("station_a", "station_b", "station_c"):
+        bus.register_station(FakePassStation(name))
+
+    task = RingTask(payload=TaskPayload(content="review me"), next_station="station_a")
+    await bus.inject_task(task)
+    snapshotted = await bus.snapshot_task(str(task.task_id))
+
+    assert snapshotted is task
+    assert task.status is TaskStatus.HUMAN_REVIEW
+    await bus._tick()
+    assert task.status is TaskStatus.HUMAN_REVIEW
+    assert bus.task_queue.qsize() == 0
+
+    # A second loop pass cannot duplicate the review record or reintroduce the
+    # task into circulation.
+    await bus._tick()
+    review_lines = Path(ring_config.off_ramp.human_review_queue).read_text().splitlines()
+    assert len(review_lines) == 1
+    assert str(task.task_id) in review_lines[0]
+    await bus.checkpoint_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_delivery_failure_marks_failed_without_requeue(
+    ring_config, tmp_path
+) -> None:
+    """A broken terminal sink must not make an off-ramped task circulate forever."""
+    ring_config.bus.convergence_threshold = 1
+    ring_config.off_ramp.output_dir = None
+    ring_config.off_ramp.file_sink = str(tmp_path)  # a directory, not a file
+    bus = RingBus(ring_config)
+    for name in ("station_a", "station_b", "station_c"):
+        bus.register_station(FakePassStation(name))
+
+    task = RingTask(payload=TaskPayload(content="sink failure"), next_station="station_a")
+    await bus.inject_task(task)
+    await bus._tick()
+
+    assert task.status is TaskStatus.FAILED
+    assert bus.task_queue.qsize() == 0
+    assert len(task.history) == 1
+    await bus.checkpoint_manager.close()
 
 
 @pytest.mark.asyncio

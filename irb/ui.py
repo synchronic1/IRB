@@ -809,6 +809,11 @@ $("tasks").addEventListener("click", async (ev) => {
       <span class="note">${t.turn_count} turns · ${t.checkpoints} checkpoints · next ${esc(t.next_station || "—")}</span>
     </div>
     <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(t.content)}</div>
+    ${t.output_path ? `<h2 style="margin-top:16px">Output</h2>
+      <div class="note" style="margin-bottom:6px">
+        <a href="${esc(api('/api/tasks/' + t.task_id + '/output'))}" target="_blank">open document</a>
+        · <span class="mono">${esc(t.output_path)}</span>
+      </div>` : ""}
     ${Object.keys(t.overrides || {}).length ? `<h2 style="margin-top:16px">Inference overrides</h2>
       <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(t.overrides, null, 2))}</div>` : ""}
     ${Object.keys(t.metadata || {}).length ? `<h2 style="margin-top:16px">Metadata</h2>

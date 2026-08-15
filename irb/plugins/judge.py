@@ -31,6 +31,10 @@ class JudgeStation(ModelBackedStation):
         criteria: list[str] | None = None,
         threshold: float = 0.7,
         timeout: int = 45,
+        # A reasoning model spends this budget on hidden reasoning before it
+        # emits the scores. 256 was enough for the JSON alone and nothing
+        # else, so every call came back empty and scored 0.0.
+        max_tokens: int = 2000,
         api_key: str | None = None,
         api_key_env: str | None = None,
         allowed_models: list[str] | None = None,
@@ -41,6 +45,7 @@ class JudgeStation(ModelBackedStation):
         self.criteria = criteria or ["coherence", "correctness"]
         self.threshold = threshold
         self.timeout = timeout
+        self.max_tokens = max_tokens
         # When set, a per-task model override must name one of these.
         self.allowed_models = list(allowed_models) if allowed_models else None
 
@@ -55,7 +60,7 @@ class JudgeStation(ModelBackedStation):
         )
 
     # Inference settings a caller may retarget per task.
-    OVERRIDABLE = ("model", "criteria", "threshold")
+    OVERRIDABLE = ("model", "criteria", "threshold", "max_tokens")
 
     async def process(self, task: RingTask) -> Checkpoint:
         """Score the task output across criteria."""
@@ -75,9 +80,30 @@ class JudgeStation(ModelBackedStation):
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
-                max_tokens=256,
+                max_tokens=self._setting(task, "max_tokens", self.max_tokens),
             )
-            raw = response.choices[0].message.content or "{}"
+            choice = response.choices[0]
+            raw = choice.message.content or ""
+            if not raw.strip():
+                # An empty reply is a broken call, not a bad answer. Scoring it
+                # 0.0 would fail the task and, worse, feed the bus a fake
+                # "no improvement" signal. Report it with no score instead.
+                detail = (
+                    f"exhausted its {self._setting(task, 'max_tokens', self.max_tokens)}-token "
+                    "budget before answering (reasoning tokens consumed it)"
+                    if getattr(choice, "finish_reason", None) == "length"
+                    else "returned no content"
+                )
+                logger.warning(
+                    "judge_empty_response",
+                    station=self.name, task_id=str(task.task_id), model=model,
+                    finish_reason=getattr(choice, "finish_reason", None),
+                )
+                return Checkpoint(
+                    station=self.name,
+                    verdict="FAIL",
+                    reason=f"Judge {detail}; raise max_tokens for this station",
+                )
 
             # Extract JSON from potential markdown fences
             if "```json" in raw:

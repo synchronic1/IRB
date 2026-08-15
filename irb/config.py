@@ -126,6 +126,15 @@ class OffRampConfig(BaseModel):
     which meant a test run would append to the production sink.
     """
 
+    # The readable artifact: one file per off-ramped task. Markdown by
+    # default because a task's payload is usually a document, and a JSON
+    # string is the wrong container to hand back to a person.
+    output_dir: str | None = "data/output"
+    output_format: Literal["md", "txt", "json"] = "md"
+    # Per-ring subdirectories keep rings from mixing in one folder.
+    output_per_ring: bool = True
+
+    # The append-only machine log, kept alongside the documents.
     file_sink: str | None = "data/off_ramped.jsonl"
     human_review_queue: str | None = "data/human_review.jsonl"
 
@@ -160,6 +169,8 @@ class RingConfig(BaseModel):
     def _topology_non_empty(cls, v: list[str]) -> list[str]:
         if len(v) < 2:
             raise ValueError("ring_topology must contain at least 2 stations")
+        if len(set(v)) != len(v):
+            raise ValueError("ring_topology must contain unique stations")
         return v
 
     def get_station_config(self, name: str) -> dict[str, Any] | None:

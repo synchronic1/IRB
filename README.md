@@ -138,6 +138,45 @@ A `tool` station takes either a `script` path to a `.py` file or an importable
 `DELETE /api/rings/{id}/api/stations/{name}` removes one, refusing to leave
 fewer than two.
 
+## Where output is saved
+
+When a task off-ramps it is written as a document, Markdown by default, one
+file per task:
+
+```
+data/output/<ring>/<YYYYMMDD-HHMMSS>-<task-id8>.md
+```
+
+YAML frontmatter carries the provenance (task id, ring, turns, checkpoint
+count, final and best score, and any metadata you injected); the body is the
+task's final output; a checkpoint table is appended. Fetch it over HTTP with
+`GET /api/tasks/{id}/output`, or follow the link in the task detail dialog.
+
+Configure it under `off_ramp` in `irb.yaml`:
+
+```yaml
+off_ramp:
+  output_dir: data/output        # null disables document output
+  output_format: md              # md | txt | json
+  output_per_ring: true          # false flattens rings into one directory
+  file_sink: data/off_ramped.jsonl      # the append-only machine log
+  human_review_queue: data/human_review.jsonl
+```
+
+A single task can name its own destination and format at injection:
+
+```bash
+curl -X POST http://bus:9090/api/inject -d '{
+  "content": "# Spec ...",
+  "metadata": {"output_path": "/srv/specs/url-shortener.md"}
+}'
+```
+
+`output_format` in metadata works the same way. The JSONL log keeps its record
+either way and records the document path alongside it, so the machine-readable
+history and the readable artifact stay in step. A failed write is reported in
+the record rather than costing the task its history.
+
 ## Why a task leaves the ring
 
 | Reason | Trigger |

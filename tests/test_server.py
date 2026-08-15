@@ -10,7 +10,7 @@ import pytest
 from irb.core import RingBus
 from irb.server import ControlServer
 from irb.station import AbstractStation, ModelBackedStation
-from irb.task import Checkpoint, RingTask, TaskPayload
+from irb.task import Checkpoint, RingTask
 
 
 class FakePassStation(ModelBackedStation):
@@ -18,14 +18,20 @@ class FakePassStation(ModelBackedStation):
 
     OVERRIDABLE = ("model", "temperature", "system_prompt")
 
-    def __init__(self, name: str, allowed_models: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        allowed_models: list[str] | None = None,
+        live_models: list[str] | None = None,
+    ) -> None:
         super().__init__(name)
         self.model = "default-model"
         self.endpoint = "http://fake.test/v1"
         self.allowed_models = allowed_models
+        self.live_models = live_models or ["muse", "muse-glimmer", "triage"]
 
     async def available_models(self) -> list[str]:
-        return ["muse", "muse-glimmer", "triage"]
+        return list(self.live_models)
 
     async def process(self, task: RingTask) -> Checkpoint:
         return self._pass(reason="ok")
@@ -181,7 +187,7 @@ async def test_dashboard_is_served(running_bus) -> None:
 @pytest.mark.asyncio
 async def test_overrides_are_carried_and_rejected(running_bus) -> None:
     """A caller can retarget inference per station, and bad requests fail fast."""
-    _bus, port = running_bus
+    bus, port = running_bus
 
     status, body = await _request(port, "POST", "/api/inject", {
         "content": "spec",
@@ -224,6 +230,42 @@ async def test_overrides_are_carried_and_rejected(running_bus) -> None:
     })
     assert status == 400
     assert any("no inference overrides" in p for p in body["problems"])
+
+    # Type and range validation prevents malformed judge/LLM settings from
+    # reaching a plugin several stations later.
+    bus.stations["station_a"].OVERRIDABLE = (
+        "model", "temperature", "max_tokens", "criteria", "threshold", "system_prompt"
+    )
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_a": {"temperature": "hot"}},
+    })
+    assert status == 400
+    assert any("temperature" in p for p in body["problems"])
+
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_a": {"max_tokens": 0}},
+    })
+    assert status == 400
+    assert any("max_tokens" in p for p in body["problems"])
+
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_a": {"criteria": []}},
+    })
+    assert status == 400
+    assert any("criteria" in p for p in body["problems"])
+
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": {"station_a": {"threshold": -0.1}},
+    })
+    assert status == 400
+    assert any("threshold" in p for p in body["problems"])
+
+    # False-y non-object values must not bypass validation by becoming `{}`.
+    status, body = await _request(port, "POST", "/api/inject", {
+        "content": "x", "overrides": [],
+    })
+    assert status == 400
+    assert "JSON object" in body["problems"][0]
 
 
 @pytest.mark.asyncio
@@ -298,3 +340,21 @@ async def test_station_model_listing_and_retarget(running_bus) -> None:
 
     status, body = await _request(port, "POST", "/api/stations/station_a", {"nope": 1})
     assert status == 400
+
+
+@pytest.mark.asyncio
+async def test_model_picker_uses_live_endpoint_inventory(running_bus) -> None:
+    """An allowlist cannot make a model appear after the endpoint stops serving it."""
+    bus, port = running_bus
+    bus.stations["station_b"].live_models = ["muse"]
+
+    status, body = await _request(port, "GET", "/api/stations/station_b/models")
+    assert status == 200
+    assert body["models"] == ["muse"]
+
+    status, body = await _request(
+        port, "POST", "/api/stations/station_b", {"model": "muse-glimmer"}
+    )
+    assert status == 400
+    assert "not currently served" in body["error"]
+    assert bus.stations["station_b"].model == "default-model"

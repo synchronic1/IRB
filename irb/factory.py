@@ -51,6 +51,8 @@ STATION_TYPES: dict[str, dict[str, Any]] = {
             {"name": "criteria", "type": "list", "required": False,
              "default": ["coherence", "correctness"]},
             {"name": "threshold", "type": "number", "required": False, "default": 0.7},
+            {"name": "max_tokens", "type": "number", "required": False, "default": 2000,
+             "help": "Must cover hidden reasoning as well as the scores."},
             {"name": "timeout", "type": "number", "required": False, "default": 45},
             {"name": "api_key_env", "type": "string", "required": False},
         ],
@@ -179,6 +181,7 @@ def build_station(name: str, spec: dict[str, Any]) -> Station:
                 criteria=spec.get("criteria"),
                 threshold=spec.get("threshold", 0.7),
                 timeout=spec.get("timeout", 45),
+                max_tokens=spec.get("max_tokens", 2000),
                 api_key_env=spec.get("api_key_env"),
                 allowed_models=spec.get("allowed_models"),
             )

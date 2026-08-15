@@ -15,7 +15,7 @@ async def test_save_and_load_history() -> None:
     mgr = CheckpointManager(config)
 
     checkpoints = [
-        Checkpoint(station="a", verdict="PASS"),
+        Checkpoint(station="a", verdict="PASS", score=0.82),
         Checkpoint(station="b", verdict="FAIL", reason="test"),
     ]
     from uuid import uuid4
@@ -24,4 +24,5 @@ async def test_save_and_load_history() -> None:
     loaded = await mgr.load_history(task_id)
     assert len(loaded) == 2
     assert loaded[0].station == "a"
+    assert loaded[0].score == 0.82
     assert loaded[1].verdict.value == "FAIL"

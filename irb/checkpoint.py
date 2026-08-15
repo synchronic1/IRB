@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     verdict TEXT NOT NULL,
     reason TEXT,
     retry_station TEXT,
+    score REAL,
     payload_hash TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -53,6 +54,12 @@ class CheckpointManager:
             db = await aiosqlite.connect(self._db_path)
             db.row_factory = aiosqlite.Row
             await db.executescript(_SCHEMA)
+            async with db.execute("PRAGMA table_info(checkpoints)") as cursor:
+                columns = {row["name"] for row in await cursor.fetchall()}
+            if "score" not in columns:
+                # Existing installations predate score persistence. SQLite's
+                # additive migration keeps those databases readable.
+                await db.execute("ALTER TABLE checkpoints ADD COLUMN score REAL")
             await db.commit()
             self._db = db
         return self._db
@@ -77,6 +84,7 @@ class CheckpointManager:
                 cp.verdict.value,
                 cp.reason,
                 cp.retry_station,
+                cp.score,
                 cp.payload_hash,
             )
             for cp in history
@@ -84,8 +92,8 @@ class CheckpointManager:
         await db.executemany(
             """
             INSERT INTO checkpoints
-            (task_id, station, timestamp, verdict, reason, retry_station, payload_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            (task_id, station, timestamp, verdict, reason, retry_station, score, payload_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             records,
         )
@@ -96,7 +104,7 @@ class CheckpointManager:
         db = await self._conn()
         async with db.execute(
             """
-            SELECT station, timestamp, verdict, reason, retry_station, payload_hash
+            SELECT station, timestamp, verdict, reason, retry_station, score, payload_hash
             FROM checkpoints
             WHERE task_id = ?
             ORDER BY id ASC
@@ -111,6 +119,7 @@ class CheckpointManager:
                 verdict=row["verdict"],
                 reason=row["reason"],
                 retry_station=row["retry_station"],
+                score=row["score"],
                 payload_hash=row["payload_hash"],
             )
             for row in rows
