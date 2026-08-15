@@ -269,7 +269,8 @@ DASHBOARD_HTML = """<!doctype html>
       </div>
     </div>
 
-    <div class="card">
+    <div>
+      <div class="card">
       <h2>Tasks</h2>
       <div class="scroll">
         <table>
@@ -278,9 +279,9 @@ DASHBOARD_HTML = """<!doctype html>
         </table>
       </div>
       <div class="empty" id="none" hidden>No tasks yet — inject one to start circulation.</div>
-    </div>
+      </div>
 
-    <div class="card" style="margin-top:16px">
+      <div class="card" style="margin-top:16px">
       <div class="head-row">
         <h2 style="margin:0">Trace <span class="note" id="trace-task"></span></h2>
         <div class="row" style="gap:12px">
@@ -292,6 +293,7 @@ DASHBOARD_HTML = """<!doctype html>
         </div>
       </div>
       <pre class="term" id="trace"><span class="dim">Select a task to watch it move through the ring.</span></pre>
+      </div>
     </div>
   </div>
 </div>
