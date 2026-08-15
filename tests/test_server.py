@@ -108,6 +108,28 @@ async def test_inject_rejects_empty_content(running_bus) -> None:
 
 
 @pytest.mark.asyncio
+async def test_inject_carries_metadata(running_bus) -> None:
+    _bus, port = running_bus
+    status, body = await _request(
+        port, "POST", "/api/inject", {"content": "tagged", "metadata": {"source": "test"}}
+    )
+    assert status == 202
+
+    _status, detail = await _request(port, "GET", f"/api/tasks/{body['task_id']}")
+    assert detail["metadata"] == {"source": "test"}
+
+
+@pytest.mark.asyncio
+async def test_inject_rejects_non_object_metadata(running_bus) -> None:
+    _bus, port = running_bus
+    status, body = await _request(
+        port, "POST", "/api/inject", {"content": "x", "metadata": ["not", "an", "object"]}
+    )
+    assert status == 400
+    assert "metadata" in body["error"]
+
+
+@pytest.mark.asyncio
 async def test_unknown_task_and_route_404(running_bus) -> None:
     _bus, port = running_bus
     status, _ = await _request(port, "GET", "/api/tasks/does-not-exist")

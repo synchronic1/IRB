@@ -97,6 +97,10 @@ def _build_stations(bus: RingBus, config: RingConfig) -> None:
                         max_tokens=raw.get("max_tokens", 2048),
                         timeout=raw.get("timeout", 60),
                         api_key_env=raw.get("api_key_env"),
+                        # The payload is overwritten every lap, so the system
+                        # prompt is the only instruction that survives more
+                        # than one pass through the ring.
+                        system_prompt=raw.get("system_prompt"),
                     )
                 )
             elif stype == "judge":
@@ -239,19 +243,75 @@ def _call(url: str, method: str = "GET", payload: dict | None = None, timeout: f
         raise typer.Exit(1) from exc
 
 
+MAX_INJECT_FILE_BYTES = 1024 * 1024
+
+
 @app.command()
 def inject(
-    task: str = typer.Argument(..., help="Task content to inject onto the bus"),
+    task: str | None = typer.Argument(None, help="Task content to inject onto the bus"),
+    file: Path | None = typer.Option(
+        None, "--file", "-f", help="Read task content from a file (e.g. a Markdown spec)"
+    ),
     config: Path = typer.Option(Path("irb.yaml"), "--config", "-c"),
     next_station: str | None = typer.Option(None, "--station", "-s", help="Initial station"),
+    metadata: str | None = typer.Option(None, "--metadata", "-m", help="JSON object of metadata"),
     url: str | None = typer.Option(None, "--url", help="Control-plane URL override"),
 ) -> None:
-    """Inject a task onto the running ring bus."""
+    """Inject a task onto the running ring bus.
+
+    Content comes from the argument, from --file, or from stdin when piped.
+    """
+    extra: dict[str, Any] = {}
+
+    if file is not None:
+        if task is not None:
+            typer.echo("Give either a task argument or --file, not both.", err=True)
+            raise typer.Exit(1)
+        if not file.is_file():
+            typer.echo(f"No such file: {file}", err=True)
+            raise typer.Exit(1)
+        size = file.stat().st_size
+        if size > MAX_INJECT_FILE_BYTES:
+            typer.echo(
+                f"{file} is {size // 1024}KB; limit is {MAX_INJECT_FILE_BYTES // 1024}KB.",
+                err=True,
+            )
+            raise typer.Exit(1)
+        try:
+            content = file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            typer.echo(f"{file} is not UTF-8 text.", err=True)
+            raise typer.Exit(1) from None
+        extra = {"source": "file", "filename": file.name, "bytes": size}
+    elif task is not None:
+        content = task
+    elif not sys.stdin.isatty():
+        content = sys.stdin.read()
+        extra = {"source": "stdin"}
+    else:
+        typer.echo("Provide task content as an argument, via --file, or on stdin.", err=True)
+        raise typer.Exit(1)
+
+    if not content.strip():
+        typer.echo("Task content is empty.", err=True)
+        raise typer.Exit(1)
+
+    if metadata:
+        try:
+            supplied = json.loads(metadata)
+        except json.JSONDecodeError as exc:
+            typer.echo(f"--metadata is not valid JSON: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        if not isinstance(supplied, dict):
+            typer.echo("--metadata must be a JSON object.", err=True)
+            raise typer.Exit(1)
+        extra = {**extra, **supplied}
+
     cfg = load_config(config)
     result = _call(
         f"{_base_url(cfg, url)}/api/inject",
         method="POST",
-        payload={"content": task, "station": next_station},
+        payload={"content": content, "station": next_station, "metadata": extra},
     )
     typer.echo(f"Task injected: {result['task_id']} → {result['next_station']}")
 
@@ -283,6 +343,60 @@ def tasks(
     """List tasks known to the running bus."""
     cfg = load_config(config)
     typer.echo(json.dumps(_call(f"{_base_url(cfg, url)}/api/tasks"), indent=2))
+
+
+@app.command()
+def models(
+    config: Path = typer.Option(Path("irb.yaml"), "--config", "-c"),
+) -> None:
+    """List models each configured endpoint actually serves.
+
+    Stations name a model that the endpoint must advertise (LiteLLM, Ollama,
+    vLLM, NVIDIA NIM — anything OpenAI-compatible). This asks each endpoint
+    what it has, and flags stations pointing at a model that is not there.
+    """
+    cfg = load_config(config)
+
+    # station name → (endpoint, model), for every station that calls out
+    endpoints: dict[str, list[tuple[str, str]]] = {}
+    for station_name in cfg.ring_topology:
+        raw = cfg.get_station_config(station_name) or {}
+        endpoint, model = raw.get("endpoint"), raw.get("model")
+        if endpoint and model:
+            endpoints.setdefault(endpoint, []).append((station_name, model))
+
+    if not endpoints:
+        typer.echo("No stations declare an endpoint and model.")
+        return
+
+    problems = 0
+    for endpoint, stations in endpoints.items():
+        typer.echo(f"\n{endpoint}")
+        try:
+            listing = _call(f"{endpoint.rstrip('/')}/models", timeout=10.0)
+            available = sorted(
+                m["id"] if isinstance(m, dict) else str(m)
+                for m in (listing.get("data") or listing.get("models") or [])
+            )
+        except typer.Exit:
+            typer.echo("  unreachable — cannot verify station models", err=True)
+            problems += 1
+            continue
+
+        typer.echo(f"  serves {len(available)}: {', '.join(available) or '(none)'}")
+        for station_name, model in stations:
+            # LiteLLM accepts a provider-prefixed alias (openai/foo) for a
+            # model it lists as bare (foo), so compare on the suffix too.
+            bare = model.split("/", 1)[-1]
+            ok = model in available or bare in available
+            if not ok:
+                problems += 1
+            mark = "ok" if ok else "NOT SERVED"
+            typer.echo(f"  {station_name}: {model} [{mark}]")
+
+    if problems:
+        typer.echo(f"\n{problems} station(s) or endpoint(s) need attention.", err=True)
+        raise typer.Exit(1)
 
 
 @app.command()

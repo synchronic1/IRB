@@ -96,6 +96,34 @@ store:
   path: data/irb.db
   checkpoint_interval: 10   # write checkpoints every N turns
 
+# --- Choosing a model provider -------------------------------------------
+#
+# There is no separate "provider" setting. A station points at any
+# OpenAI-compatible base URL via `endpoint`, and names a model that URL
+# serves via `model`. The provider is whatever is behind the endpoint:
+# LiteLLM, Ollama, vLLM, NVIDIA NIM, or api.openai.com itself.
+#
+# For a model served by a LiteLLM proxy, use the proxy's /v1 base URL and
+# the name LiteLLM advertises for it:
+#
+#   model_a:
+#     type: llm
+#     endpoint: http://192.168.1.214:4000/v1   # the LiteLLM proxy
+#     model: muse-glimmer                      # as listed by GET /v1/models
+#     api_key_env: LITELLM_API_KEY             # only if the proxy needs a key
+#     system_prompt: |                         # survives every lap; see below
+#       Refine the text you are given. Return only the improved text.
+#
+# LiteLLM also accepts a provider-prefixed alias (openai/muse-glimmer);
+# both forms resolve to the same model.
+#
+# Run `irb models` to list what each configured endpoint actually serves and
+# flag any station pointing at a model that is not there.
+#
+# On system_prompt: an LLM station overwrites task.payload.content with its
+# own output on every pass, so the injected text is consumed after the first
+# lap. Anything that must persist across laps belongs in system_prompt.
+
 # Control plane — API, dashboard, and metrics on one port.
 # Without this the runtime binds nothing and no task can be injected
 # into a running bus.

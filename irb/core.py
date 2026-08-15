@@ -376,6 +376,7 @@ class RingBus:
             "next_station": task.next_station,
             "content": task.payload.content,
             "created_at": task.created_at.isoformat(),
+            "metadata": task.payload.metadata,
             "checkpoints": len(task.history),
             "last_verdict": last.verdict.value if last else None,
             "last_station": last.station if last else None,

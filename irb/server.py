@@ -209,6 +209,10 @@ class ControlServer:
         if not isinstance(content, str) or not content.strip():
             return Response.error("'content' must be a non-empty string", 400)
 
+        metadata = payload.get("metadata") or {}
+        if not isinstance(metadata, dict):
+            return Response.error("'metadata' must be a JSON object", 400)
+
         station = payload.get("station") or (
             self.bus.ring_order[0] if self.bus.ring_order else None
         )
@@ -216,7 +220,7 @@ class ControlServer:
             return Response.error("bus has no stations configured", 400)
 
         task = RingTask(
-            payload=TaskPayload(content=content, metadata=payload.get("metadata") or {}),
+            payload=TaskPayload(content=content, metadata=metadata),
             next_station=station,
         )
         await self.bus.inject_task(task)

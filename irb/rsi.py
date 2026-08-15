@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import structlog
@@ -30,12 +31,15 @@ class RSIStation(AbstractStation):
         mutation_strategies: list[str] | None = None,
         max_mutations: int = 5,
         api_key: str | None = None,
+        api_key_env: str | None = None,
     ) -> None:
         super().__init__(name)
         self.endpoint = endpoint
         self.model = model
         self.mutation_strategies = mutation_strategies or ["prompt_rewrite"]
         self.max_mutations = max_mutations
+        if api_key_env:
+            api_key = os.environ.get(api_key_env)
         self.api_key = api_key
         self._client = None
 

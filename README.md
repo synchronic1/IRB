@@ -31,13 +31,51 @@ irb run --config irb.yaml
 
 # 4. Inject a task (in another terminal) — this reaches the running bus
 irb inject "Solve this logic puzzle: ..."
+irb inject --file spec.md                 # or circulate a Markdown spec
+cat spec.md | irb inject                  # or pipe it
 
-# 5. Check live status, or list tasks
+# 5. Check live status, list tasks, or verify station models
 irb status
 irb tasks
+irb models
 ```
 
-Then open <http://localhost:9090> for the dashboard.
+Then open <http://localhost:9090> for the dashboard, where you can also drop a
+file onto the inject box.
+
+## Choosing a model provider
+
+There is no separate provider setting. A station points at any
+OpenAI-compatible base URL with `endpoint` and names a model that URL serves
+with `model`. The provider is whatever sits behind the endpoint — LiteLLM,
+Ollama, vLLM, NVIDIA NIM, or OpenAI itself.
+
+```yaml
+model_a:
+  type: llm
+  endpoint: http://192.168.1.214:4000/v1   # a LiteLLM proxy
+  model: muse-glimmer                      # as listed by GET /v1/models
+  api_key_env: LITELLM_API_KEY             # only if the proxy needs a key
+  system_prompt: |
+    Refine the text you are given. Return only the improved text.
+```
+
+LiteLLM also accepts a provider-prefixed alias (`openai/muse-glimmer`); both
+forms resolve to the same model. Run `irb models` to list what each configured
+endpoint actually serves and flag stations pointing at a model that is not
+there.
+
+### The payload is consumed, the system prompt is not
+
+An LLM station sends `task.payload.content` as the user message and then
+**overwrites the payload with the model's reply**. Injected text therefore only
+survives its first pass through the ring; on the next lap the model receives
+its own previous output. That is what makes convergence work — the ring
+refines an artifact until it stops changing.
+
+Anything that must persist across laps belongs in `system_prompt`. Without one,
+a task like "What is 2+2?" is answered once and then the ring refines the
+answer, having lost the question.
 
 ## Control plane
 

@@ -80,11 +80,13 @@ DASHBOARD_HTML = """<!doctype html>
   .node-count { font-size: 9px; font-weight: 700; fill: #fff; font-family: ui-monospace, Menlo, monospace; }
 
   form { display: flex; flex-direction: column; gap: 10px; }
-  textarea, select {
+  textarea, select, input {
     width: 100%; padding: 9px 11px; border-radius: 8px; font: inherit;
     border: 1px solid var(--border); background: var(--bg); color: var(--text); resize: vertical;
   }
   textarea { min-height: 74px; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+  input { font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  input.bad { border-color: var(--fail); }
   .row { display: flex; gap: 10px; align-items: center; }
   button {
     padding: 9px 16px; border-radius: 8px; border: 1px solid transparent;
@@ -92,7 +94,15 @@ DASHBOARD_HTML = """<!doctype html>
   }
   button:hover { filter: brightness(1.08); }
   button:disabled { opacity: .5; cursor: not-allowed; }
+  button.ghost {
+    background: transparent; color: var(--text);
+    border-color: var(--border); font-weight: 500; padding: 7px 12px;
+  }
+  button.ghost:hover { border-color: var(--accent); color: var(--accent); filter: none; }
   .note { font-size: 12px; color: var(--muted); min-height: 16px; }
+  #drop { border-radius: 8px; transition: box-shadow .12s; }
+  #drop.over { box-shadow: 0 0 0 2px var(--accent); }
+  #drop.over textarea { border-color: var(--accent); }
 
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th {
@@ -145,7 +155,16 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="card">
         <h2>Inject task</h2>
         <form id="inject">
-          <textarea id="content" placeholder="Task content to circulate…" required></textarea>
+          <div id="drop">
+            <textarea id="content" placeholder="Task content to circulate, or drop a file here…" required></textarea>
+          </div>
+          <div class="row">
+            <button type="button" class="ghost" id="pick">Choose file…</button>
+            <span class="note" id="file-note">or drop a .md spec onto the box</span>
+            <input type="file" id="file" hidden
+                   accept=".md,.markdown,.txt,.json,.yaml,.yml,.py,.js,.ts,.rst,.csv,text/*">
+          </div>
+          <input id="metadata" placeholder='metadata (optional JSON, e.g. {"source":"cli"})'>
           <div class="row">
             <select id="station"><option value="">first station</option></select>
             <button type="submit" id="go">Inject</button>
@@ -283,9 +302,81 @@ async function refresh() {
   }
 }
 
+// --- File injection ------------------------------------------------------
+// The file is read in the browser and its text becomes the task payload, so
+// the API stays JSON-only and you can review or edit a spec before injecting.
+const MAX_FILE_BYTES = 1024 * 1024;
+let loadedFile = null;
+
+async function loadFile(file) {
+  if (!file) return;
+  if (file.size > MAX_FILE_BYTES) {
+    $("file-note").textContent =
+      `${file.name} is ${(file.size / 1024).toFixed(0)}KB — limit is 1MB`;
+    return;
+  }
+  try {
+    const text = await file.text();
+    if (!text.trim()) {
+      $("file-note").textContent = `${file.name} is empty`;
+      return;
+    }
+    $("content").value = text;
+    loadedFile = { filename: file.name, bytes: file.size };
+    $("file-note").textContent =
+      `loaded ${file.name} (${(file.size / 1024).toFixed(1)}KB, ${text.split(/\\r?\\n/).length} lines)`;
+  } catch (e) {
+    $("file-note").textContent = "could not read file: " + e.message;
+  }
+}
+
+$("pick").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", (ev) => loadFile(ev.target.files[0]));
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach(evt =>
+  drop.addEventListener(evt, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach(evt =>
+  drop.addEventListener(evt, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => loadFile(e.dataTransfer.files[0]));
+
+// Typing over a loaded file means it is no longer that file's contents.
+$("content").addEventListener("input", () => {
+  if (loadedFile) {
+    loadedFile = null;
+    $("file-note").textContent = "or drop a .md spec onto the box";
+  }
+});
+
 $("inject").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const body = { content: $("content").value, station: $("station").value || null };
+
+  // Validate metadata locally so a typo is caught here, not as a 400.
+  const rawMeta = $("metadata").value.trim();
+  let metadata = null;
+  if (rawMeta) {
+    try {
+      metadata = JSON.parse(rawMeta);
+      if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
+        throw new Error("must be a JSON object");
+      }
+    } catch (e) {
+      $("metadata").classList.add("bad");
+      $("note").textContent = "metadata: " + e.message;
+      return;
+    }
+  }
+  $("metadata").classList.remove("bad");
+
+  // Record provenance when the payload came from a file, without clobbering
+  // any key the user set by hand.
+  if (loadedFile) metadata = Object.assign({ source: "file" }, loadedFile, metadata || {});
+
+  const body = {
+    content: $("content").value,
+    station: $("station").value || null,
+    metadata: metadata,
+  };
   $("go").disabled = true;
   $("note").textContent = "injecting…";
   try {
@@ -296,6 +387,10 @@ $("inject").addEventListener("submit", async (ev) => {
     if (!res.ok) throw new Error(data.error || "inject failed");
     $("note").textContent = "injected " + data.task_id.slice(0, 8) + " → " + data.next_station;
     $("content").value = "";
+    $("metadata").value = "";
+    $("file").value = "";
+    loadedFile = null;
+    $("file-note").textContent = "or drop a .md spec onto the box";
     refresh();
   } catch (e) {
     $("note").textContent = "error: " + e.message;
@@ -321,6 +416,8 @@ $("tasks").addEventListener("click", async (ev) => {
       <span class="note">${t.turn_count} turns · ${t.checkpoints} checkpoints · next ${esc(t.next_station || "—")}</span>
     </div>
     <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(t.content)}</div>
+    ${Object.keys(t.metadata || {}).length ? `<h2 style="margin-top:16px">Metadata</h2>
+      <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(t.metadata, null, 2))}</div>` : ""}
     <h2 style="margin-top:16px">Checkpoint history</h2>
     <ul class="hist">${hist || '<li><span class="note">none yet</span></li>'}</ul>`;
   $("detail").showModal();
