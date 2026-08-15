@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-from typing import Any
 
 import structlog
 from openai import AsyncOpenAI
 
+from ..config import DEFAULT_INFERENCE_TIMEOUT_SECONDS, effective_inference_timeout
 from ..station import HealthStatus, ModelBackedStation, StationHealth
 from ..task import Checkpoint, RingTask
 
@@ -27,7 +27,7 @@ class LLMStation(ModelBackedStation):
         model: str,
         temperature: float = 0.7,
         max_tokens: int = 2048,
-        timeout: int = 60,
+        timeout: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS,
         api_key: str | None = None,
         api_key_env: str | None = None,
         system_prompt: str | None = None,
@@ -38,7 +38,7 @@ class LLMStation(ModelBackedStation):
         self.endpoint = endpoint
         self.temperature = temperature
         self.max_tokens = max_tokens
-        self.timeout = timeout
+        self.timeout = effective_inference_timeout(timeout)
         self.system_prompt = system_prompt
         # When set, a per-task model override must name one of these.
         self.allowed_models = list(allowed_models) if allowed_models else None
@@ -51,8 +51,17 @@ class LLMStation(ModelBackedStation):
         self.client = AsyncOpenAI(
             base_url=endpoint,
             api_key=resolved_key,
-            timeout=timeout,
+            timeout=self.timeout,
         )
+
+        if self.timeout != timeout:
+            logger.warning(
+                "inference_timeout_raised",
+                station=self.name,
+                configured_timeout=timeout,
+                effective_timeout=self.timeout,
+                minimum_timeout=DEFAULT_INFERENCE_TIMEOUT_SECONDS,
+            )
 
     # Inference settings a caller may retarget per task.
     OVERRIDABLE = ("model", "temperature", "max_tokens", "system_prompt")

@@ -32,7 +32,7 @@ stations:
     model: llama3.3:70b
     temperature: 0.7
     max_tokens: 2048
-    timeout: 60
+    timeout: 600  # generous wait for long generation/reasoning
 
   judge:
     type: judge
@@ -42,7 +42,7 @@ stations:
       - coherence
       - correctness
       - safety
-    timeout: 45
+    timeout: 600  # generous wait for long judging/reasoning
 
   model_b:
     type: llm
@@ -50,7 +50,7 @@ stations:
     model: llama-3.3-70b-instruct
     temperature: 0.5
     max_tokens: 2048
-    timeout: 30
+    timeout: 600  # model stations wait for long generation/reasoning
     # api_key_env: NVIDIA_API_KEY  # reads from env var
 
   tool_analysis:

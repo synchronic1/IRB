@@ -244,7 +244,7 @@ What each station accepts is declared in `/api/stations`:
 | Station type | Overridable |
 |---|---|
 | `llm` | `model`, `temperature`, `max_tokens`, `system_prompt` |
-| `judge` | `model`, `criteria`, `threshold` |
+| `judge` | `model`, `criteria`, `threshold`, `max_tokens` |
 | guards, convergence | nothing — they run no inference |
 
 `endpoint` and credentials are deliberately not overridable: a caller may
@@ -268,6 +268,15 @@ with specific reasons rather than a failure several stations into the ring:
   "unknown station 'ghost'; ring has input_guard, model_a, judge, convergence_guard, output_guard"
 ]}
 ```
+
+### Model wait policy
+
+The ring awaits each model and judge response before advancing the task. The
+default inference timeout is 600 seconds (10 minutes), leaving room for long
+generation and hidden reasoning. This is a safety ceiling, not a target
+latency. A legacy `timeout` below 600 is raised to 600 at station creation so
+an older `irb.yaml` cannot bring back the former 45/60-second cutoff; tool
+station timeouts remain independent.
 
 Disable it with `server.enabled: false`; the bus then runs unreachable, which
 is only useful for embedding `RingBus` directly.

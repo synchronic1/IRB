@@ -102,6 +102,10 @@ class RingBus:
         # since it last improved).
         self._score_progress: dict[str, tuple[float, int]] = {}
 
+        # Live trace: task_id → recent events, for watching a task move
+        # through the ring. Bounded per task so memory stays flat.
+        self._traces: dict[str, deque[dict[str, Any]]] = {}
+
         # Human-review delivery is terminal and must happen at most once per
         # task, even when a snapshot races with the station loop.
         self._human_review_queued: set[str] = set()
@@ -599,6 +603,8 @@ class RingBus:
                     entry["model"] = station.model
                 if getattr(station, "allowed_models", None):
                     entry["allowed_models"] = station.allowed_models
+                if getattr(station, "timeout", None) is not None:
+                    entry["timeout_seconds"] = station.timeout
             described.append(entry)
         return described
 

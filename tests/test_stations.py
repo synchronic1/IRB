@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from irb.cli import _build_stations
-from irb.config import BusConfig, RingConfig
+from irb.config import DEFAULT_INFERENCE_TIMEOUT_SECONDS, BusConfig, RingConfig
 from irb.core import RingBus
 from irb.station import ModelBackedStation
 from irb.task import Checkpoint, RingTask
@@ -74,6 +74,37 @@ def test_llm_station_without_system_prompt_is_none() -> None:
     bus = RingBus(cfg)
     _build_stations(bus, cfg)
     assert bus.stations["model_a"].system_prompt is None
+
+
+def test_llm_station_raises_a_stale_short_timeout() -> None:
+    """An old deployment config must not cut off long model reasoning."""
+    cfg = _config({
+        "model_a": {
+            "type": "llm",
+            "endpoint": "http://litellm.test/v1",
+            "model": "muse",
+            "timeout": 60,
+        }
+    })
+    bus = RingBus(cfg)
+    _build_stations(bus, cfg)
+
+    assert bus.stations["model_a"].timeout == DEFAULT_INFERENCE_TIMEOUT_SECONDS
+
+
+def test_judge_station_uses_the_same_inference_timeout_floor() -> None:
+    cfg = _config({
+        "judge": {
+            "type": "judge",
+            "endpoint": "http://litellm.test/v1",
+            "model": "muse",
+            "timeout": 45,
+        }
+    })
+    bus = RingBus(cfg)
+    _build_stations(bus, cfg)
+
+    assert bus.stations["judge"].timeout == DEFAULT_INFERENCE_TIMEOUT_SECONDS
 
 
 def test_rsi_station_accepts_api_key_env(monkeypatch) -> None:

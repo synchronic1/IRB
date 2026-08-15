@@ -15,6 +15,7 @@ from typing import Any
 
 import structlog
 
+from .config import DEFAULT_INFERENCE_TIMEOUT_SECONDS
 from .station import Station
 
 logger = structlog.get_logger("irb.factory")
@@ -38,7 +39,9 @@ STATION_TYPES: dict[str, dict[str, Any]] = {
              "help": "Survives every lap; the payload does not."},
             {"name": "temperature", "type": "number", "required": False, "default": 0.7},
             {"name": "max_tokens", "type": "number", "required": False, "default": 2048},
-            {"name": "timeout", "type": "number", "required": False, "default": 60},
+            {"name": "timeout", "type": "number", "required": False,
+             "default": DEFAULT_INFERENCE_TIMEOUT_SECONDS,
+             "help": "Maximum wait for generation, including long reasoning (seconds)."},
             {"name": "api_key_env", "type": "string", "required": False},
         ],
     },
@@ -53,7 +56,9 @@ STATION_TYPES: dict[str, dict[str, Any]] = {
             {"name": "threshold", "type": "number", "required": False, "default": 0.7},
             {"name": "max_tokens", "type": "number", "required": False, "default": 2000,
              "help": "Must cover hidden reasoning as well as the scores."},
-            {"name": "timeout", "type": "number", "required": False, "default": 45},
+            {"name": "timeout", "type": "number", "required": False,
+             "default": DEFAULT_INFERENCE_TIMEOUT_SECONDS,
+             "help": "Maximum wait for judging, including long reasoning (seconds)."},
             {"name": "api_key_env", "type": "string", "required": False},
         ],
     },
@@ -168,7 +173,7 @@ def build_station(name: str, spec: dict[str, Any]) -> Station:
                 model=spec["model"],
                 temperature=spec.get("temperature", 0.7),
                 max_tokens=spec.get("max_tokens", 2048),
-                timeout=spec.get("timeout", 60),
+                timeout=spec.get("timeout", DEFAULT_INFERENCE_TIMEOUT_SECONDS),
                 api_key_env=spec.get("api_key_env"),
                 system_prompt=spec.get("system_prompt"),
                 allowed_models=spec.get("allowed_models"),
@@ -180,7 +185,7 @@ def build_station(name: str, spec: dict[str, Any]) -> Station:
                 model=spec["model"],
                 criteria=spec.get("criteria"),
                 threshold=spec.get("threshold", 0.7),
-                timeout=spec.get("timeout", 45),
+                timeout=spec.get("timeout", DEFAULT_INFERENCE_TIMEOUT_SECONDS),
                 max_tokens=spec.get("max_tokens", 2000),
                 api_key_env=spec.get("api_key_env"),
                 allowed_models=spec.get("allowed_models"),

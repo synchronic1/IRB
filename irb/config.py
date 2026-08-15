@@ -7,7 +7,21 @@ from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator
-from pydantic_settings import BaseSettings
+
+# Model calls are awaited by the ring until the provider responds or this
+# safety ceiling is reached.  Ten minutes leaves room for long generations
+# and hidden reasoning while still preventing a permanently stuck request.
+DEFAULT_INFERENCE_TIMEOUT_SECONDS = 600
+
+
+def effective_inference_timeout(timeout: int) -> int:
+    """Return the minimum timeout allowed for a model-backed station.
+
+    Older deployment configs may still contain the former 45/60 second
+    values.  Raising those values here keeps a stale config from reintroducing
+    premature model timeouts after an upgrade.
+    """
+    return max(int(timeout), DEFAULT_INFERENCE_TIMEOUT_SECONDS)
 
 
 class BusConfig(BaseModel):
@@ -23,6 +37,9 @@ class BusConfig(BaseModel):
     stagnation_limit: int = 3
     # How much a score must rise to count as improvement.
     stagnation_epsilon: float = 0.01
+    # Events retained per task for the live trace. Bounded so a long-lived
+    # task cannot grow the runtime's memory without limit. 0 disables.
+    trace_limit: int = 200
 
 
 class LLMStationConfig(BaseModel):
@@ -33,7 +50,7 @@ class LLMStationConfig(BaseModel):
     model: str
     temperature: float = 0.7
     max_tokens: int = 2048
-    timeout: int = 60
+    timeout: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS
     api_key_env: str | None = None
 
 
@@ -44,7 +61,8 @@ class JudgeStationConfig(BaseModel):
     endpoint: str
     model: str
     criteria: list[str] = Field(default_factory=list)
-    timeout: int = 45
+    max_tokens: int = 2000
+    timeout: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS
     api_key_env: str | None = None
 
 
@@ -74,7 +92,7 @@ class RSIStationConfig(BaseModel):
     model: str
     mutation_strategies: list[str] = Field(default_factory=list)
     max_mutations_per_task: int = 5
-    timeout: int = 60
+    timeout: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS
     api_key_env: str | None = None
 
 

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
 
 import structlog
 from openai import AsyncOpenAI
 
+from ..config import DEFAULT_INFERENCE_TIMEOUT_SECONDS, effective_inference_timeout
 from ..station import ModelBackedStation
 from ..task import Checkpoint, RingTask
 
@@ -30,7 +30,7 @@ class JudgeStation(ModelBackedStation):
         model: str,
         criteria: list[str] | None = None,
         threshold: float = 0.7,
-        timeout: int = 45,
+        timeout: int = DEFAULT_INFERENCE_TIMEOUT_SECONDS,
         # A reasoning model spends this budget on hidden reasoning before it
         # emits the scores. 256 was enough for the JSON alone and nothing
         # else, so every call came back empty and scored 0.0.
@@ -44,7 +44,7 @@ class JudgeStation(ModelBackedStation):
         self.endpoint = endpoint
         self.criteria = criteria or ["coherence", "correctness"]
         self.threshold = threshold
-        self.timeout = timeout
+        self.timeout = effective_inference_timeout(timeout)
         self.max_tokens = max_tokens
         # When set, a per-task model override must name one of these.
         self.allowed_models = list(allowed_models) if allowed_models else None
@@ -56,8 +56,17 @@ class JudgeStation(ModelBackedStation):
         self.client = AsyncOpenAI(
             base_url=endpoint,
             api_key=resolved_key,
-            timeout=timeout,
+            timeout=self.timeout,
         )
+
+        if self.timeout != timeout:
+            logger.warning(
+                "inference_timeout_raised",
+                station=self.name,
+                configured_timeout=timeout,
+                effective_timeout=self.timeout,
+                minimum_timeout=DEFAULT_INFERENCE_TIMEOUT_SECONDS,
+            )
 
     # Inference settings a caller may retarget per task.
     OVERRIDABLE = ("model", "criteria", "threshold", "max_tokens")
