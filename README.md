@@ -138,6 +138,31 @@ A `tool` station takes either a `script` path to a `.py` file or an importable
 `DELETE /api/rings/{id}/api/stations/{name}` removes one, refusing to leave
 fewer than two.
 
+## Watching a task
+
+Click a task in the dashboard to select it; the trace card below replays the
+runtime's own narration of that task as a terminal:
+
+```
+07:57:15.354 t0 model_a            PASS 13489ms llm_response_generated (openai/muse-glimmer)
+07:57:15.354 t0 judge            → enter JudgeStation
+07:57:28.523 t0 judge              PASS 13168ms score=0.90 Judge scores passed: {...}
+07:57:28.523 t0 convergence_guard  FAIL 0ms insufficient_turns (0 < 2)
+07:57:28.523 t0 convergence_guard  ↻ retry routed back to input_guard
+07:57:28.523 t1 input_guard        PASS 0ms input_validated
+07:57:28.523 t1 ■ off-ramp convergence
+```
+
+This is separate from checkpoint history, which only records verdicts. A trace
+also captures station entries, per-station timings, which model actually ran,
+and routing decisions — so a slow lap shows you where the time went.
+
+`GET /api/tasks/{id}/trace?since=<seq>` returns the events; `since` is the last
+sequence number you saw, so polling never re-reads or skips one. Sequence
+numbers are monotonic and survive eviction: the window keeps the most recent
+`bus.trace_limit` events per task (default 200, `0` disables) and reports how
+many were `dropped`.
+
 ## Where output is saved
 
 When a task off-ramps it is written as a document, Markdown by default, one

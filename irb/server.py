@@ -18,7 +18,7 @@ import asyncio
 import json
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import structlog
 
@@ -174,12 +174,15 @@ class ControlServer:
         if length:
             body = await reader.readexactly(length)
 
-        path = unquote(urlparse(raw_target).path)
+        parsed = urlparse(raw_target)
+        path = unquote(parsed.path)
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         if method == "OPTIONS":
             return Response(200, b"", "text/plain")
-        return await self._route(method, path, body)
+        return await self._route(method, path, body, query)
 
-    async def _route(self, method: str, path: str, body: bytes) -> Response:
+    async def _route(self, method: str, path: str, body: bytes,
+                     query: dict[str, str] | None = None) -> Response:
         path = path.rstrip("/") or "/"
 
         # Ring-scoped routes delegate to the same handlers as the default ring,
@@ -195,7 +198,7 @@ class ControlServer:
                 return await self._decommission_ring(ring_id)
             if not tail and method == "GET":
                 return Response.json(self._ring_detail(ring))
-            return await self._ring_route(ring, method, "/" + tail, body)
+            return await self._ring_route(ring, method, "/" + tail, body, query)
 
         if path == "/api/rings" and method == "GET":
             if self.manager is None:
@@ -219,11 +222,13 @@ class ControlServer:
         if path == "/.well-known/ai-plugin.json" and method == "GET":
             return Response.json(self._plugin_manifest())
         # Everything else is ring-scoped; unprefixed paths mean the default ring.
-        return await self._ring_route(self.bus, method, path, body)
+        return await self._ring_route(self.bus, method, path, body, query)
 
-    async def _ring_route(self, ring: Any, method: str, path: str, body: bytes) -> Response:
+    async def _ring_route(self, ring: Any, method: str, path: str, body: bytes,
+                          query: dict[str, str] | None = None) -> Response:
         """Handle an operation against one ring, prefixed or not."""
         path = path.rstrip("/") or "/"
+        since = int((query or {}).get("since") or 0)
 
         if path == "/api/stations" and method == "GET":
             return Response.json({"stations": ring.describe_stations()})
@@ -253,6 +258,8 @@ class ControlServer:
                 return await self._snapshot(ring, rest[: -len("/snapshot")])
             if rest.endswith("/output") and method == "GET":
                 return await self._task_output(ring, rest[: -len("/output")])
+            if rest.endswith("/trace") and method == "GET":
+                return self._task_trace(ring, rest[: -len("/trace")], since)
             if method == "GET":
                 detail = ring.get_task(rest)
                 if detail is None:
@@ -538,6 +545,13 @@ class ControlServer:
                     task.next_station = original
             return Response.error(str(exc), 500)
         return Response.json({"station": name, "removed": True, "ring_order": ring.ring_order})
+
+    def _task_trace(self, bus: Any, task_id: str, since: int = 0) -> Response:
+        """Events for one task, for the dashboard's terminal view."""
+        trace = bus.get_trace(task_id, since=since)
+        if trace is None:
+            return Response.error("task not found", 404)
+        return Response.json(trace)
 
     async def _task_output(self, bus: Any, task_id: str) -> Response:
         """Serve the document a task produced when it left the ring."""

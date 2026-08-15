@@ -190,6 +190,27 @@ DASHBOARD_HTML = """<!doctype html>
   }
   button.icon:hover { border-color: var(--accent); color: var(--accent); filter: none; }
 
+  /* A terminal stays dark in both themes — that is what makes it read as a
+     console rather than another panel. */
+  .term {
+    margin: 0; padding: 12px 14px; border-radius: 8px; height: 300px; overflow-y: auto;
+    background: #0c0e13; color: #cfd6e4; border: 1px solid #222735;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; line-height: 1.55; white-space: pre-wrap; word-break: break-word;
+  }
+  /* Hanging indent: wrapped text lines up past the timestamp column. */
+  .term .ln { padding-left: 13ch; text-indent: -13ch; }
+  .term .t { color: #5b6472; }
+  .term .st { color: #6f97f5; }
+  .term .dim { color: #6b7484; }
+  .term .ok { color: #3ecf8e; }
+  .term .warn { color: #e5b23c; }
+  .term .err { color: #f2705a; }
+  .term .ms { color: #8b94a3; }
+  .term .arrow { color: #6b7484; }
+  tbody tr.sel { background: color-mix(in srgb, var(--accent) 12%, transparent); }
+  tbody tr.sel td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
+
   .field { margin-bottom: 10px; }
   .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
   .field .hint { font-size: 11px; color: var(--muted); margin-top: 3px; }
@@ -257,6 +278,20 @@ DASHBOARD_HTML = """<!doctype html>
         </table>
       </div>
       <div class="empty" id="none" hidden>No tasks yet — inject one to start circulation.</div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="head-row">
+        <h2 style="margin:0">Trace <span class="note" id="trace-task"></span></h2>
+        <div class="row" style="gap:12px">
+          <button class="ghost" id="trace-detail" disabled>Details</button>
+          <label class="note" style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="trace-follow" checked style="width:auto;margin:0">
+            follow
+          </label>
+        </div>
+      </div>
+      <pre class="term" id="trace"><span class="dim">Select a task to watch it move through the ring.</span></pre>
     </div>
   </div>
 </div>
@@ -495,9 +530,93 @@ function renderTasks(tasks) {
       <td class="mono">${esc(t.next_station || "—")}</td>
       <td><div class="trunc">${esc(t.content)}</div></td>
     </tr>`).join("");
+  // innerHTML replaced the rows, so re-apply the selection marker.
+  document.querySelectorAll("#tasks tr").forEach(tr =>
+    tr.classList.toggle("sel", tr.dataset.id === selectedTask));
 }
 
 let stationIndex = [];
+
+// --- Trace terminal ------------------------------------------------------
+// Replays the runtime's own narration of a task: entering a station, what it
+// decided, how long it took, and why it left the ring.
+let selectedTask = null;
+let traceSeq = 0;
+
+function clockOf(ts) {
+  const d = new Date(ts * 1000);
+  return d.toTimeString().slice(0, 8) + "." +
+    String(d.getMilliseconds()).padStart(3, "0");
+}
+
+const VERDICT_CLASS = { PASS: "ok", FAIL: "warn", HUMAN_REVIEW: "warn" };
+
+function traceLine(ev) {
+  const time = `<span class="t">${clockOf(ev.ts)}</span>`;
+  const station = `<span class="st">${esc((ev.station || "").padEnd(18))}</span>`;
+  const turn = `<span class="dim">t${ev.turn}</span>`;
+  const ms = ev.elapsed_ms == null ? "" :
+    ` <span class="ms">${ev.elapsed_ms}ms</span>`;
+  const score = ev.score == null ? "" :
+    ` <span class="dim">score=</span><span class="ms">${ev.score.toFixed(2)}</span>`;
+  const detail = ev.detail ? ` <span class="dim">${esc(String(ev.detail).slice(0, 110))}</span>` : "";
+
+  const line = (inner) => `<div class="ln">${inner}</div>`;
+
+  switch (ev.event) {
+    case "injected":
+      return line(`${time} ${turn} <span class="ok">▸ injected</span> <span class="st">${esc(ev.station)}</span>${detail}`);
+    case "station_enter":
+      return line(`${time} ${turn} ${station}<span class="arrow">→ enter</span>${detail}`);
+    case "station_exit": {
+      const cls = VERDICT_CLASS[ev.verdict] || "dim";
+      return line(`${time} ${turn} ${station}<span class="${cls}">${esc(ev.verdict)}</span>${ms}${score}${detail}`);
+    }
+    case "retry":
+      return line(`${time} ${turn} ${station}<span class="warn">↻ retry</span>${detail}`);
+    case "off_ramp":
+      return line(`${time} ${turn} <span class="ok">■ off-ramp</span>${detail}`);
+    default:
+      return line(`${time} ${turn} <span class="dim">${esc(ev.event)}</span>${detail}`);
+  }
+}
+
+function selectTask(taskId) {
+  selectedTask = taskId;
+  $("trace-detail").disabled = !taskId;
+  traceSeq = 0;
+  $("trace").innerHTML = '<span class="dim">waiting for events…</span>';
+  $("trace-task").textContent = taskId ? `· ${taskId.slice(0, 8)}` : "";
+  document.querySelectorAll("#tasks tr").forEach(tr =>
+    tr.classList.toggle("sel", tr.dataset.id === taskId));
+  refreshTrace();
+}
+
+async function refreshTrace() {
+  if (!selectedTask) return;
+  try {
+    const res = await fetch(api(`/api/tasks/${encodeURIComponent(selectedTask)}/trace?since=${traceSeq}`));
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.events.length && traceSeq === 0) {
+      $("trace").innerHTML = '<span class="dim">no events recorded for this task</span>';
+      return;
+    }
+    if (!data.events.length) return;
+
+    if (traceSeq === 0) {
+      $("trace").innerHTML = data.dropped
+        ? `<div class="ln dim">… ${data.dropped} earlier events dropped from the window</div>`
+        : "";
+    }
+    $("trace").insertAdjacentHTML("beforeend",
+      data.events.map(traceLine).join(""));
+    traceSeq = data.latest_seq;
+    if ($("trace-follow").checked) $("trace").scrollTop = $("trace").scrollHeight;
+  } catch (e) {
+    // A dropped poll is not worth clearing the terminal for.
+  }
+}
 
 // --- Rings ---------------------------------------------------------------
 function renderRings(rings) {
@@ -792,10 +911,13 @@ $("inject").addEventListener("submit", async (ev) => {
   }
 });
 
-$("tasks").addEventListener("click", async (ev) => {
+$("tasks").addEventListener("click", (ev) => {
   const row = ev.target.closest("tr");
-  if (!row) return;
-  const res = await fetch(api("/api/tasks/" + row.dataset.id));
+  if (row) selectTask(row.dataset.id);
+});
+
+async function openTaskDetail(taskId) {
+  const res = await fetch(api("/api/tasks/" + taskId));
   if (!res.ok) return;
   const t = await res.json();
   const hist = (t.history || []).map(h => `
@@ -821,12 +943,16 @@ $("tasks").addEventListener("click", async (ev) => {
     <h2 style="margin-top:16px">Checkpoint history</h2>
     <ul class="hist">${hist || '<li><span class="note">none yet</span></li>'}</ul>`;
   $("detail").showModal();
-});
+}
 
 $("close").addEventListener("click", () => $("detail").close());
+$("trace-detail").addEventListener("click", () => {
+  if (selectedTask) openTaskDetail(selectedTask);
+});
 
 refresh();
 setInterval(refresh, 2000);
+setInterval(refreshTrace, 1000);
 </script>
 </body>
 </html>

@@ -105,6 +105,7 @@ class RingBus:
         # Live trace: task_id → recent events, for watching a task move
         # through the ring. Bounded per task so memory stays flat.
         self._traces: dict[str, deque[dict[str, Any]]] = {}
+        self._trace_seq: dict[str, int] = {}
 
         # Human-review delivery is terminal and must happen at most once per
         # task, even when a snapshot races with the station loop.
@@ -190,6 +191,8 @@ class RingBus:
             self._task_registry[str(task.task_id)] = task
         await self.task_queue.put(task)
         self.metrics.counter("irb_tasks_injected", 1)
+        self._trace(task, "injected", station=task.next_station,
+                    detail=f"{len(task.payload.content)} chars")
         logger.info("task_injected", task_id=str(task.task_id), next_station=task.next_station)
 
     async def snapshot_task(self, task_id: str) -> RingTask | None:
@@ -314,8 +317,20 @@ class RingBus:
             turn_count=task.turn_count,
         )
 
+        self._trace(task, "station_enter", station=station_name,
+                    detail=type(station).__name__)
+        started = time.monotonic()
         checkpoint = await station.process(task)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
         task.add_checkpoint(checkpoint)
+
+        verdict = checkpoint.verdict.value
+        self._trace(
+            task, "station_exit",
+            level="warn" if verdict == "FAIL" else "info",
+            station=station_name, verdict=verdict, elapsed_ms=elapsed_ms,
+            score=checkpoint.score, detail=checkpoint.reason,
+        )
 
         # A snapshot may have arrived while the station awaited an external
         # model or tool. Finish this checkpoint, queue review, and do not route
@@ -400,6 +415,8 @@ class RingBus:
             retry_station=retry,
         )
         self.metrics.counter("irb_checkpoints_failed", 1, tags={"station": checkpoint.station})
+        self._trace(task, "retry", level="warn", station=checkpoint.station,
+                    detail=f"routed back to {retry}")
 
         # Returning to the entry station completes a lap just as a PASS does.
         # Without this a task the judge keeps failing sat at turn_count 0 and
@@ -493,6 +510,8 @@ class RingBus:
         if task.status is not TaskStatus.CIRCULATING:
             return
         task.status = TaskStatus.OFF_RAMPED
+        self._trace(task, "off_ramp", level="success", detail=reason,
+                    station=task.next_station)
         logger.info(
             "task_off_ramped",
             task_id=str(task.task_id),
@@ -715,6 +734,53 @@ class RingBus:
                             f"'{station_name}.threshold' must be a finite number between 0 and 1"
                         )
         return errors
+
+    # ------------------------------------------------------------------
+    # Live trace
+    # ------------------------------------------------------------------
+    def _trace(self, task: RingTask, event: str, level: str = "info", **fields: Any) -> None:
+        """Record one step of a task's journey through the ring.
+
+        This is the runtime's own narration — what the dashboard replays as a
+        terminal. It is deliberately separate from checkpoint history, which
+        records verdicts; a trace also captures entries, timings, models, and
+        routing decisions that never become checkpoints.
+        """
+        limit = self.bus_config.trace_limit
+        if limit <= 0:
+            return
+        key = str(task.task_id)
+        buffer = self._traces.get(key)
+        if buffer is None:
+            buffer = self._traces.setdefault(key, deque(maxlen=limit))
+        # Sequence numbers are monotonic per task and survive eviction, so a
+        # client polling with `since` never re-reads or skips an event.
+        self._trace_seq[key] = self._trace_seq.get(key, 0) + 1
+        buffer.append({
+            "seq": self._trace_seq[key],
+            "ts": time.time(),
+            "event": event,
+            "level": level,
+            "turn": task.turn_count,
+            **fields,
+        })
+
+    def get_trace(self, task_id: str, since: int = 0) -> dict[str, Any] | None:
+        """Return a task's trace events, oldest first.
+
+        `since` is the last sequence number the caller has seen, so polling
+        returns only what is new.
+        """
+        if task_id not in self._task_registry:
+            return None
+        events = [e for e in self._traces.get(task_id, ()) if e["seq"] > since]
+        return {
+            "task_id": task_id,
+            "latest_seq": self._trace_seq.get(task_id, 0),
+            "retained": len(self._traces.get(task_id, ())),
+            "dropped": max(0, self._trace_seq.get(task_id, 0) - len(self._traces.get(task_id, ()))),
+            "events": events,
+        }
 
     def _task_summary(self, task: RingTask) -> dict[str, Any]:
         """Compact task view for list endpoints."""
