@@ -362,6 +362,24 @@ let currentRing = "default";
 let stationTypes = {};
 const api = (p) => `/api/rings/${encodeURIComponent(currentRing)}${p}`;
 
+// The control plane requires a bearer token when it is bound beyond loopback.
+// Keep the token in localStorage and ask for it once, on the first 401.
+let apiToken = localStorage.getItem("irb_token") || "";
+const apiFetch = async (url, opts = {}) => {
+  const headers = new Headers(opts.headers || {});
+  if (apiToken) headers.set("Authorization", `Bearer ${apiToken}`);
+  const res = await fetch(url, { ...opts, headers });
+  if (res.status === 401) {
+    const entered = prompt("IRB API token required:");
+    if (entered) {
+      apiToken = entered.trim();
+      localStorage.setItem("irb_token", apiToken);
+      return apiFetch(url, opts);
+    }
+  }
+  return res;
+};
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
 
@@ -443,7 +461,7 @@ async function openStationPicker(name) {
   $("station-body").innerHTML = `<h2>${esc(name)}</h2><p class="note">Loading models…</p>`;
   $("station-dialog").showModal();
   try {
-    const res = await fetch(api(`/api/stations/${encodeURIComponent(name)}/models`));
+    const res = await apiFetch(api(`/api/stations/${encodeURIComponent(name)}/models`));
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "could not load models");
 
@@ -475,7 +493,7 @@ async function openStationPicker(name) {
         apply.disabled = true;
         $("apply-note").textContent = "applying…";
         try {
-          const r = await fetch(api(`/api/stations/${encodeURIComponent(name)}`), {
+          const r = await apiFetch(api(`/api/stations/${encodeURIComponent(name)}`), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ model }),
@@ -597,7 +615,7 @@ function selectTask(taskId) {
 async function refreshTrace() {
   if (!selectedTask) return;
   try {
-    const res = await fetch(api(`/api/tasks/${encodeURIComponent(selectedTask)}/trace?since=${traceSeq}`));
+    const res = await apiFetch(api(`/api/tasks/${encodeURIComponent(selectedTask)}/trace?since=${traceSeq}`));
     if (!res.ok) return;
     const data = await res.json();
     if (!data.events.length && traceSeq === 0) {
@@ -645,7 +663,7 @@ $("rings").addEventListener("click", async (ev) => {
     ev.stopPropagation();
     const id = kill.dataset.kill;
     if (!confirm(`Decommission ring "${id}"? Its in-flight tasks are discarded.`)) return;
-    const res = await fetch(`/api/rings/${encodeURIComponent(id)}`, { method: "DELETE" });
+    const res = await apiFetch(`/api/rings/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.ok && currentRing === id) currentRing = "default";
     refresh();
     return;
@@ -688,7 +706,7 @@ function collectSpec(type) {
 
 async function openAddStation() {
   if (!Object.keys(stationTypes).length) {
-    stationTypes = (await fetch("/api/station-types").then(r => r.json())).types || {};
+    stationTypes = (await apiFetch("/api/station-types").then(r => r.json())).types || {};
   }
   $("new-type").innerHTML = Object.entries(stationTypes)
     .map(([k, v]) => `<option value="${esc(k)}">${esc(v.label)} (${esc(k)})</option>`).join("");
@@ -716,7 +734,7 @@ $("add-confirm").addEventListener("click", async () => {
   $("add-confirm").disabled = true;
   $("add-note").textContent = "adding…";
   try {
-    const res = await fetch(api("/api/stations"), {
+    const res = await apiFetch(api("/api/stations"), {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const out = await res.json();
@@ -759,7 +777,7 @@ $("ring-confirm").addEventListener("click", async () => {
   $("ring-confirm").disabled = true;
   $("ring-note").textContent = "creating…";
   try {
-    const res = await fetch("/api/rings", {
+    const res = await apiFetch("/api/rings", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const out = await res.json();
@@ -776,7 +794,7 @@ $("ring-confirm").addEventListener("click", async () => {
 
 async function refresh() {
   try {
-    const rings = (await fetch("/api/rings").then(r => r.json())).rings || [];
+    const rings = (await apiFetch("/api/rings").then(r => r.json())).rings || [];
     // A ring can vanish underneath us if another client decommissions it.
     if (rings.length && !rings.some(r => r.ring_id === currentRing)) {
       currentRing = rings[0].ring_id;
@@ -786,9 +804,9 @@ async function refresh() {
     $("ring-name").textContent = active ? `· ${active.name}` : "";
 
     const [s, t, st] = await Promise.all([
-      fetch(api("/api/status")).then(r => r.json()),
-      fetch(api("/api/tasks")).then(r => r.json()),
-      fetch(api("/api/stations")).then(r => r.json()),
+      apiFetch(api("/api/status")).then(r => r.json()),
+      apiFetch(api("/api/tasks")).then(r => r.json()),
+      apiFetch(api("/api/stations")).then(r => r.json()),
     ]);
     stationIndex = st.stations || [];
     $("state").textContent = s.running ? "running" : "stopped";
@@ -894,7 +912,7 @@ $("inject").addEventListener("submit", async (ev) => {
   $("go").disabled = true;
   $("note").textContent = "injecting…";
   try {
-    const res = await fetch(api("/api/inject"), {
+    const res = await apiFetch(api("/api/inject"), {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const data = await res.json();
@@ -919,7 +937,7 @@ $("tasks").addEventListener("click", (ev) => {
 });
 
 async function openTaskDetail(taskId) {
-  const res = await fetch(api("/api/tasks/" + taskId));
+  const res = await apiFetch(api("/api/tasks/" + taskId));
   if (!res.ok) return;
   const t = await res.json();
   const hist = (t.history || []).map(h => `

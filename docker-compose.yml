@@ -11,6 +11,10 @@ services:
       - irb-data:/app/data
     environment:
       - PYTHONUNBUFFERED=1
+      # The control plane is authenticated and loopback-only by default; a
+      # container must opt into a public bind and supply a token.
+      - IRB_HOST=0.0.0.0
+      - IRB_API_TOKEN=${IRB_API_TOKEN:?set IRB_API_TOKEN before starting}
       - NVIDIA_API_KEY=${NVIDIA_API_KEY:-}
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
     ports:

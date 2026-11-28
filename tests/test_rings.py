@@ -7,6 +7,7 @@ import asyncio
 import pytest
 
 from irb.core import RingBus
+from irb.factory import build_station
 from irb.manager import RingManager, RingPersistenceError
 from irb.server import ControlServer
 from tests.test_server import FakePassStation, _request
@@ -205,8 +206,8 @@ async def test_a_ring_keeps_at_least_two_stations(hosted) -> None:
 
 
 @pytest.mark.asyncio
-async def test_python_script_station(hosted, tmp_path) -> None:
-    """Adding a .py file as a process — the case the + button exists for."""
+async def test_python_script_station_is_refused_over_http(hosted, tmp_path) -> None:
+    """A caller may not point the server at a local .py file to execute."""
     _manager, port, _t = hosted
     script = tmp_path / "step.py"
     script.write_text(
@@ -218,8 +219,18 @@ async def test_python_script_station(hosted, tmp_path) -> None:
         "name": "shout",
         "spec": {"type": "tool", "script": str(script), "function": "run"},
     })
-    assert status == 201
-    assert "shout" in body["ring_order"]
+    assert status == 400
+    assert any("not accepted over HTTP" in p for p in body["problems"])
+
+
+def test_python_script_station_still_builds_from_config(tmp_path) -> None:
+    """The trusted config/CLI path keeps the capability."""
+    script = tmp_path / "step.py"
+    script.write_text("def run(task):\n    return {'ok': True}\n")
+    station = build_station(
+        "shout", {"type": "tool", "script": str(script), "function": "run"}
+    )
+    assert station.name == "shout"
 
 
 @pytest.mark.asyncio

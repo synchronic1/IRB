@@ -15,7 +15,9 @@ keep-alive semantics.
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
@@ -37,6 +39,7 @@ _STATUS_TEXT = {
     201: "Created",
     202: "Accepted",
     400: "Bad Request",
+    401: "Unauthorized",
     404: "Not Found",
     405: "Method Not Allowed",
     413: "Payload Too Large",
@@ -73,7 +76,7 @@ class Response:
             f"Content-Type: {self.content_type}\r\n"
             f"Content-Length: {len(self.body)}\r\n"
             "Access-Control-Allow-Origin: *\r\n"
-            "Access-Control-Allow-Headers: Content-Type\r\n"
+            "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
             "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
             "Cache-Control: no-store\r\n"
             "Connection: close\r\n"
@@ -85,8 +88,10 @@ class Response:
 class ControlServer:
     """Serves the IRB API, dashboard, and metrics for a running bus."""
 
-    def __init__(self, bus: Any, host: str = "0.0.0.0", port: int = 9090,
-                 metrics_path: str = "/metrics", manager: Any = None) -> None:
+    def __init__(self, bus: Any, host: str = "127.0.0.1", port: int = 9090,
+                 metrics_path: str = "/metrics", manager: Any = None,
+                 api_token: str | None = None,
+                 allowed_endpoints: set[str] | None = None) -> None:
         self.bus = bus
         self.host = host
         self.port = port
@@ -94,6 +99,15 @@ class ControlServer:
         # When a manager is present the server hosts many rings; `bus` stays
         # the default one so existing routes and clients keep working.
         self.manager = manager
+        # A token makes /api require `Authorization: Bearer <token>`. When it is
+        # absent the server may only listen on loopback (enforced in start()).
+        self.api_token = api_token or os.environ.get("IRB_API_TOKEN") or None
+        # Endpoint hosts an HTTP caller may point a station at. Empty means no
+        # caller-supplied endpoint is accepted, which is the safe default.
+        if allowed_endpoints is None:
+            raw = os.environ.get("IRB_ALLOWED_ENDPOINTS", "")
+            allowed_endpoints = {item.strip().lower() for item in raw.split(",") if item.strip()}
+        self.allowed_endpoints = allowed_endpoints
         self._server: asyncio.AbstractServer | None = None
 
     def _ring(self, ring_id: str) -> Any:
@@ -104,12 +118,55 @@ class ControlServer:
             raise LookupError(f"unknown ring '{ring_id}'")
         return self.manager.get(ring_id)
 
+    @staticmethod
+    def _is_loopback(host: str) -> bool:
+        return host in ("127.0.0.1", "::1", "localhost")
+
+    def _authorized(self, path: str, headers: dict[str, str]) -> bool:
+        """True when the request may touch the API.
+
+        Only /api is protected: the dashboard, health check and metrics stay
+        reachable so a probe or browser can discover that a token is required.
+        """
+        if not self.api_token or not path.startswith("/api/"):
+            return True
+        provided = headers.get("authorization", "")
+        return hmac.compare_digest(provided, f"Bearer {self.api_token}")
+
+    def _spec_violations(self, spec: Any) -> list[str]:
+        """Reject spec fields that would let an HTTP caller run code or reach the network."""
+        if not isinstance(spec, dict):
+            return ["station spec must be a JSON object"]
+        problems: list[str] = []
+        for key in ("script", "module"):
+            if spec.get(key):
+                problems.append(
+                    f"'{key}' is not accepted over HTTP; declare the station in the config file"
+                )
+        endpoint = spec.get("endpoint")
+        if endpoint:
+            parsed = urlparse(str(endpoint))
+            host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or not host:
+                problems.append("'endpoint' must be an http(s) URL")
+            elif host not in self.allowed_endpoints:
+                problems.append(
+                    f"endpoint host '{host}' is not allowlisted (set IRB_ALLOWED_ENDPOINTS)"
+                )
+        return problems
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
     async def start(self) -> asyncio.AbstractServer:
+        if not self._is_loopback(self.host) and not self.api_token:
+            raise RuntimeError(
+                f"refusing to bind {self.host}:{self.port} without authentication; "
+                "set IRB_API_TOKEN (or bind 127.0.0.1)"
+            )
         self._server = await asyncio.start_server(self._handle_client, self.host, self.port)
-        logger.info("control_server_started", host=self.host, port=self.port)
+        logger.info("control_server_started", host=self.host, port=self.port,
+                    auth=bool(self.api_token))
         return self._server
 
     async def stop(self) -> None:
@@ -179,6 +236,8 @@ class ControlServer:
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         if method == "OPTIONS":
             return Response(200, b"", "text/plain")
+        if not self._authorized(path, headers):
+            return Response.json({"error": "missing or invalid bearer token"}, 401)
         return await self._route(method, path, body, query)
 
     async def _route(self, method: str, path: str, body: bytes,
@@ -432,7 +491,8 @@ class ControlServer:
 
         problems: list[str] = []
         for station_name, spec in stations.items():
-            problems += [f"{station_name}: {p}" for p in validate_spec(spec)]
+            found = validate_spec(spec) + self._spec_violations(spec)
+            problems += [f"{station_name}: {p}" for p in found]
         if problems:
             return Response.json({"error": "invalid stations", "problems": problems}, 400)
 
@@ -484,7 +544,7 @@ class ControlServer:
         if not isinstance(name, str) or not name.strip():
             return Response.error("'name' must be a non-empty string", 400)
 
-        problems = validate_spec(spec)
+        problems = validate_spec(spec) + self._spec_violations(spec)
         if problems:
             return Response.json({"error": "invalid station", "problems": problems}, 400)
 

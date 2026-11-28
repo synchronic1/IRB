@@ -55,7 +55,7 @@ async def test_markdown_is_the_default_output(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_output_path_can_be_named_at_injection(tmp_path) -> None:
-    target = tmp_path / "custom" / "my-spec.md"
+    target = tmp_path / "output" / "custom" / "my-spec.md"
     manager = OffRampManager(
         file_sink=None,
         output_dir=str(tmp_path / "output"),
@@ -66,7 +66,33 @@ async def test_output_path_can_be_named_at_injection(tmp_path) -> None:
     assert target.is_file()
     assert "# Spec" in target.read_text()
     # The default location is not also used.
-    assert not (tmp_path / "output").exists()
+    assert not (tmp_path / "output" / "default").exists()
+
+
+@pytest.mark.asyncio
+async def test_output_path_outside_the_output_dir_is_refused(tmp_path) -> None:
+    """A task cannot choose a path outside the configured output directory."""
+    outside = tmp_path / "escaped.md"
+    manager = OffRampManager(
+        file_sink=None,
+        output_dir=str(tmp_path / "output"),
+        ring_id="default",
+    )
+    await manager.deliver(_task(metadata={"output_path": str(outside)}))
+
+    assert not outside.exists()
+    written = list((tmp_path / "output" / "default").glob("*.md"))
+    assert len(written) == 1
+
+
+@pytest.mark.asyncio
+async def test_output_format_cannot_choose_an_executable_suffix(tmp_path) -> None:
+    manager = OffRampManager(
+        file_sink=None, output_dir=str(tmp_path / "out"), ring_id="default"
+    )
+    path = manager.output_path(_task(metadata={"output_format": "py"}))
+    assert path is not None
+    assert path.suffix == ".md"
 
 
 @pytest.mark.asyncio
@@ -113,8 +139,9 @@ async def test_jsonl_log_records_the_document_path(tmp_path) -> None:
 async def test_a_bad_output_path_does_not_lose_the_record(tmp_path) -> None:
     log = tmp_path / "log.jsonl"
     manager = OffRampManager(file_sink=str(log), output_dir=str(tmp_path / "out"))
-    # A path whose parent is a file cannot be created.
-    blocker = tmp_path / "blocker"
+    # A path inside the output directory whose parent is a file cannot be created.
+    blocker = tmp_path / "out" / "blocker"
+    blocker.parent.mkdir(parents=True, exist_ok=True)
     blocker.write_text("not a directory")
     await manager.deliver(_task(metadata={"output_path": str(blocker / "x.md")}))
 
