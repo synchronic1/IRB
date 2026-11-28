@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
 import sys
 import urllib.error
@@ -164,14 +165,31 @@ def _base_url(cfg: RingConfig, override: str | None) -> str:
     return f"http://{host}:{cfg.server.port}"
 
 
-def _call(url: str, method: str = "GET", payload: dict | None = None, timeout: float = 10.0) -> Any:
-    """Make a JSON request to the control plane, or exit with a clear error."""
+def _call(
+    url: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    timeout: float = 10.0,
+    send_token: bool = True,
+) -> Any:
+    """Make a JSON request to the control plane, or exit with a clear error.
+
+    When IRB_API_TOKEN is set it is sent as `Authorization: Bearer`, which is
+    what a control plane bound beyond loopback requires. With no token set the
+    call goes out unchanged, so a token-less loopback deployment keeps working.
+    Callers that talk to a third-party endpoint (`models`) pass send_token=False
+    so the control-plane credential is never disclosed to it.
+    """
     data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"} if data else {}
+    token = os.environ.get("IRB_API_TOKEN") if send_token else None
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
         url,
         data=data,
         method=method,
-        headers={"Content-Type": "application/json"} if data else {},
+        headers=headers,
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -323,7 +341,9 @@ def models(
     for endpoint, stations in endpoints.items():
         typer.echo(f"\n{endpoint}")
         try:
-            listing = _call(f"{endpoint.rstrip('/')}/models", timeout=10.0)
+            # A station endpoint is a model server, not the control plane; the
+            # IRB token must never be sent to it.
+            listing = _call(f"{endpoint.rstrip('/')}/models", timeout=10.0, send_token=False)
             available = sorted(
                 m["id"] if isinstance(m, dict) else str(m)
                 for m in (listing.get("data") or listing.get("models") or [])
