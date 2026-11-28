@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -166,7 +167,9 @@ class ServerConfig(BaseModel):
     """
 
     enabled: bool = True
-    host: str = "0.0.0.0"
+    # Loopback by default: exposing the control plane is an explicit decision.
+    # A non-loopback bind requires IRB_API_TOKEN (enforced by ControlServer).
+    host: str = "127.0.0.1"
     port: int = 9090
 
 
@@ -203,4 +206,13 @@ def load_config(path: str | Path) -> RingConfig:
         raise FileNotFoundError(f"Config file not found: {path}")
     with path.open("r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
-    return RingConfig.model_validate(raw)
+    cfg = RingConfig.model_validate(raw)
+    # Containers have to bind beyond loopback; let the environment opt in
+    # explicitly rather than shipping a permissive default.
+    host = os.environ.get("IRB_HOST")
+    if host:
+        cfg.server.host = host
+    port = os.environ.get("IRB_PORT")
+    if port:
+        cfg.server.port = int(port)
+    return cfg

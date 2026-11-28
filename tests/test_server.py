@@ -44,11 +44,19 @@ class FakeGuardStation(AbstractStation):
         return self._pass(reason="guarded")
 
 
-async def _request(port: int, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+async def _request(
+    port: int,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict]:
     """Issue one HTTP request against the control plane and parse the response."""
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     raw = json.dumps(body).encode() if body is not None else b""
     head = f"{method} {path} HTTP/1.1\r\nHost: localhost\r\n"
+    for name, value in (headers or {}).items():
+        head += f"{name}: {value}\r\n"
     if raw:
         head += f"Content-Type: application/json\r\nContent-Length: {len(raw)}\r\n"
     writer.write(head.encode() + b"\r\n" + raw)
@@ -358,3 +366,71 @@ async def test_model_picker_uses_live_endpoint_inventory(running_bus) -> None:
     assert status == 400
     assert "not currently served" in body["error"]
     assert bus.stations["station_b"].model == "default-model"
+
+
+@pytest.fixture
+async def authenticated_bus(ring_config):
+    """A control plane that requires a bearer token."""
+    bus = RingBus(ring_config)
+    bus.register_station(FakePassStation("station_a"))
+    bus.register_station(FakePassStation("station_b"))
+    bus.register_station(FakeGuardStation("station_c"))
+    server = ControlServer(bus, host="127.0.0.1", port=0, api_token="s3cret")
+    await server.start()
+    port = server._server.sockets[0].getsockname()[1]
+    bus_task = asyncio.create_task(bus.run())
+    await asyncio.sleep(0.05)
+    try:
+        yield bus, port
+    finally:
+        bus.running = False
+        bus._shutdown_event.set()
+        bus_task.cancel()
+        await asyncio.gather(bus_task, return_exceptions=True)
+        await server.stop()
+        await bus.checkpoint_manager.close()
+
+
+@pytest.mark.asyncio
+async def test_api_requires_the_configured_bearer_token(authenticated_bus) -> None:
+    _bus, port = authenticated_bus
+
+    status, _body = await _request(port, "GET", "/api/stations")
+    assert status == 401
+
+    status, _body = await _request(
+        port, "GET", "/api/stations", headers={"Authorization": "Bearer wrong"}
+    )
+    assert status == 401
+
+    status, body = await _request(
+        port, "GET", "/api/stations", headers={"Authorization": "Bearer s3cret"}
+    )
+    assert status == 200
+    assert [s["name"] for s in body["stations"]] == ["station_a", "station_b", "station_c"]
+
+    # Probes and the dashboard stay reachable so a client can discover the token.
+    status, _body = await _request(port, "GET", "/healthz")
+    assert status == 200
+
+
+@pytest.mark.asyncio
+async def test_non_loopback_bind_without_a_token_is_refused(ring_config, monkeypatch) -> None:
+    """Fail closed rather than expose an unauthenticated control plane."""
+    monkeypatch.delenv("IRB_API_TOKEN", raising=False)
+    bus = RingBus(ring_config)
+    server = ControlServer(bus, host="0.0.0.0", port=0)
+    with pytest.raises(RuntimeError, match="IRB_API_TOKEN"):
+        await server.start()
+
+
+@pytest.mark.asyncio
+async def test_http_cannot_set_an_untrusted_endpoint(running_bus) -> None:
+    """A caller may not point a station at an arbitrary host (SSRF)."""
+    _bus, port = running_bus
+    status, body = await _request(port, "POST", "/api/stations", {
+        "name": "remote",
+        "spec": {"type": "llm", "endpoint": "http://169.254.169.254/v1"},
+    })
+    assert status == 400
+    assert any("not allowlisted" in p for p in body["problems"])

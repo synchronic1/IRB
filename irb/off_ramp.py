@@ -14,6 +14,10 @@ from .task import OffRampedTask, RingTask
 
 logger = structlog.get_logger("irb.off_ramp")
 
+# The only document formats a task may name. Anything else falls back to the
+# configured default, so a task cannot choose an executable extension.
+DOCUMENT_SUFFIXES = frozenset({"md", "markdown", "txt", "json"})
+
 
 class OffRampManager:
     """
@@ -37,7 +41,8 @@ class OffRampManager:
     ) -> None:
         self.file_sink = Path(file_sink) if file_sink else None
         self.human_review_queue = Path(human_review_queue) if human_review_queue else None
-        self.output_dir = Path(output_dir) if output_dir else None
+        # Resolved once so confinement checks compare against a stable root.
+        self.output_dir = Path(output_dir).expanduser().resolve() if output_dir else None
         self.output_format = output_format
         self.output_per_ring = output_per_ring
         self.ring_id = ring_id
@@ -45,19 +50,53 @@ class OffRampManager:
     def output_path(self, task: OffRampedTask) -> Path | None:
         """Where this task's document will be written.
 
-        A task may name its own path at injection; otherwise it lands under
-        the configured output directory, in a per-ring subdirectory.
+        A task may name its own path at injection, but only inside the
+        configured output directory and only with a document extension;
+        otherwise it lands under the configured output directory, in a
+        per-ring subdirectory.
         """
-        override = (task.payload.metadata or {}).get("output_path")
+        metadata = task.payload.metadata or {}
+        override = metadata.get("output_path")
         if override:
-            return Path(str(override)).expanduser()
+            confined = self._confined_path(override)
+            if confined is not None:
+                return confined
+            # Never honour an escape attempt: fall through to the safe default.
+            logger.warning(
+                "output_path_override_rejected",
+                task_id=str(task.task_id),
+                requested=str(override),
+            )
         if not self.output_dir:
             return None
 
         directory = self.output_dir / self.ring_id if self.output_per_ring else self.output_dir
         stamp = task.off_ramped_at.strftime("%Y%m%d-%H%M%S")
-        suffix = (task.payload.metadata or {}).get("output_format") or self.output_format
+        suffix = self._safe_suffix(metadata.get("output_format"))
         return directory / f"{stamp}-{str(task.task_id)[:8]}.{suffix}"
+
+    def _confined_path(self, override: Any) -> Path | None:
+        """Resolve a task-named path, or None if it leaves the output directory."""
+        if self.output_dir is None:
+            return None
+        candidate = Path(str(override)).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.output_dir / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        # resolve() follows symlinks, so this also rejects symlink escapes.
+        if not resolved.is_relative_to(self.output_dir):
+            return None
+        if resolved.suffix.lstrip(".").lower() not in DOCUMENT_SUFFIXES:
+            return None
+        return resolved
+
+    def _safe_suffix(self, requested: Any) -> str:
+        """A document extension from the allowlist, or the configured default."""
+        suffix = str(requested).lstrip(".").lower() if requested else ""
+        return suffix if suffix in DOCUMENT_SUFFIXES else self.output_format
 
     async def deliver(self, task: OffRampedTask) -> None:
         """Deliver an off-ramped task to configured sinks."""

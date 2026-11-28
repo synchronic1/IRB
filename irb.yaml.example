@@ -135,7 +135,9 @@ store:
 # into a running bus.
 server:
   enabled: true
-  host: 0.0.0.0
+  # Loopback by default. Binding any other address requires IRB_API_TOKEN,
+  # which then has to be sent as `Authorization: Bearer <token>` on /api calls.
+  host: 127.0.0.1
   port: 9090
 
 # Where tasks go when they leave the ring. Relative paths resolve against
