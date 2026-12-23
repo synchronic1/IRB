@@ -8,6 +8,7 @@ import os
 import signal
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -165,6 +166,30 @@ def _base_url(cfg: RingConfig, override: str | None) -> str:
     return f"http://{host}:{cfg.server.port}"
 
 
+def _origin(url: str) -> tuple[str, str | None, int | None]:
+    parts = urllib.parse.urlsplit(url)
+    default = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, parts.port or default
+
+
+class _SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse to carry the bearer token to another scheme, host or port.
+
+    urllib copies Authorization onto the redirected request, so following such a
+    redirect would hand the control-plane credential to whoever it points at.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if req.has_header("Authorization") and _origin(newurl) != _origin(req.full_url):
+            host = urllib.parse.urlsplit(newurl).netloc.rpartition("@")[2]
+            fp.close()
+            raise urllib.error.URLError(
+                f"it redirects to another origin ({host}), and IRB_API_TOKEN is not sent there. "
+                "If that is the control plane, pass its address with --url"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _call(
     url: str,
     method: str = "GET",
@@ -178,11 +203,12 @@ def _call(
     what a control plane bound beyond loopback requires. With no token set the
     call goes out unchanged, so a token-less loopback deployment keeps working.
     Callers that talk to a third-party endpoint (`models`) pass send_token=False
-    so the control-plane credential is never disclosed to it.
+    so the control-plane credential is never disclosed to it. A redirect that
+    would take the token to another origin is refused.
     """
     data = json.dumps(payload).encode() if payload is not None else None
     headers = {"Content-Type": "application/json"} if data else {}
-    token = os.environ.get("IRB_API_TOKEN") if send_token else None
+    token = os.environ.get("IRB_API_TOKEN", "").strip() if send_token else None
     if token:
         headers["Authorization"] = f"Bearer {token}"
     request = urllib.request.Request(
@@ -192,7 +218,8 @@ def _call(
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        opener = urllib.request.build_opener(_SameOriginRedirects)
+        with opener.open(request, timeout=timeout) as response:
             return json.loads(response.read() or b"{}")
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")
