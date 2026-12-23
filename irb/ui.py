@@ -99,6 +99,11 @@ DASHBOARD_HTML = """<!doctype html>
     border-color: var(--border); font-weight: 500; padding: 7px 12px;
   }
   button.ghost:hover { border-color: var(--accent); color: var(--accent); filter: none; }
+  button.linklike {
+    background: none; border: 0; padding: 0; color: var(--accent);
+    font: inherit; font-weight: 500; text-decoration: underline; cursor: pointer;
+  }
+  button.linklike:hover { filter: none; opacity: .8; }
   .note { font-size: 12px; color: var(--muted); min-height: 16px; }
   #drop { border-radius: 8px; transition: box-shadow .12s; }
   #drop.over { box-shadow: 0 0 0 2px var(--accent); }
@@ -382,6 +387,35 @@ const apiFetch = async (url, opts = {}) => {
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c =>
   ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+
+const outputName = (p) => {
+  const parts = String(p || "").split(/[/\\\\]/);
+  return parts[parts.length - 1] || "output.txt";
+};
+
+// The document endpoint is protected like the rest of /api, so fetch it the
+// same way apiFetch does and hand the browser a local blob. Keeping the token
+// in the request header means it never lands in a URL, tab history or log.
+async function openTaskOutput(taskId, name) {
+  const status = $("output-status");
+  if (status) status.textContent = "";
+  const res = await apiFetch(api("/api/tasks/" + encodeURIComponent(taskId) + "/output"));
+  if (!res.ok) {
+    let message = `Could not open the document (HTTP ${res.status}).`;
+    try { message = (await res.json()).error || message; } catch (_) {}
+    if (status) status.textContent = message;
+    return;
+  }
+  const href = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = href;
+  link.download = name || "output.txt";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // Give the browser time to start the download before releasing the blob.
+  setTimeout(() => URL.revokeObjectURL(href), 60000);
+}
 
 function duration(sec) {
   sec = Math.floor(sec || 0);
@@ -953,8 +987,10 @@ async function openTaskDetail(taskId) {
     <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(t.content)}</div>
     ${t.output_path ? `<h2 style="margin-top:16px">Output</h2>
       <div class="note" style="margin-bottom:6px">
-        <a href="${esc(api('/api/tasks/' + t.task_id + '/output'))}" target="_blank">open document</a>
+        <button class="linklike" data-output-task="${esc(t.task_id)}"
+                data-output-name="${esc(outputName(t.output_path))}">open document</button>
         · <span class="mono">${esc(t.output_path)}</span>
+        <span class="note" id="output-status"></span>
       </div>` : ""}
     ${Object.keys(t.overrides || {}).length ? `<h2 style="margin-top:16px">Inference overrides</h2>
       <div class="card mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(t.overrides, null, 2))}</div>` : ""}
@@ -966,6 +1002,10 @@ async function openTaskDetail(taskId) {
 }
 
 $("close").addEventListener("click", () => $("detail").close());
+$("detail-body").addEventListener("click", (ev) => {
+  const trigger = ev.target.closest("[data-output-task]");
+  if (trigger) openTaskOutput(trigger.dataset.outputTask, trigger.dataset.outputName);
+});
 $("trace-detail").addEventListener("click", () => {
   if (selectedTask) openTaskDetail(selectedTask);
 });
